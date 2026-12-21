@@ -55,11 +55,11 @@
     "@types/node": "^20.12.10",
     "@types/semver": "^7.5.8",
     "@types/ws": "^8.5.10",
-    "@vitest/coverage-v8": "^4.0.18",
+    "@vitest/coverage-v8": "^4.1.12",
     "aws-sdk-client-mock": "^4.1.0",
     "prettier": "3.2.5",
     "ts-node": "^10.9.2",
     "typescript": "^5.4.5",
-    "vitest": "^4.0.18"
+    "vitest": "^4.1.12"
   }
 }
