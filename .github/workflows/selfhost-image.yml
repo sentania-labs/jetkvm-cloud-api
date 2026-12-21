@@ -1,7 +1,7 @@
 name: Selfhost image
 
-# Upstream dev plus the open upstream PRs in .github/selfhost/prs.txt, built
-# into an image. See SELFHOST.md.
+# Upstream dev plus the open upstream PRs in .github/selfhost/prs.txt plus the
+# patches in .github/selfhost/patches, built into an image. See SELFHOST.md.
 #
 # Two jobs. "build" runs the merged upstream code with read-only permissions
 # and no registry credentials, and hands over an image tarball. "publish"
@@ -35,8 +35,8 @@ jobs:
         with:
           persist-credentials: false
 
-      # The workspace becomes upstream dev, so keep the script and list apart
-      - name: Merge upstream dev and the listed PRs
+      # The workspace becomes upstream dev, so keep the script, list and patches apart
+      - name: Merge upstream dev and the listed PRs, apply the patches
         id: merge
         env:
           GH_TOKEN: ${{ github.token }}
@@ -45,6 +45,13 @@ jobs:
           mkdir "$RUNNER_TEMP/handover"
           bash "$RUNNER_TEMP/selfhost/merge-prs.sh" "$RUNNER_TEMP/handover/inputs.txt"
           cat "$RUNNER_TEMP/handover/inputs.txt"
+          {
+            echo "### Inputs"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/handover/inputs.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           dev=$(awk '$1 == "dev" { print $2 }' "$RUNNER_TEMP/handover/inputs.txt")
           hash=$(sha256sum "$RUNNER_TEMP/handover/inputs.txt" | cut -d' ' -f1)
           {

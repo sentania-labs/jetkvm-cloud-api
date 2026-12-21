@@ -1,0 +1,259 @@
+From d23476be65d6e29d13624afc803b5314ac4b04aa Mon Sep 17 00:00:00 2001
+From: sentania <scottb@sentania.net>
+Date: Mon, 21 Dec 2026 16:05:44 -0600
+Subject: [PATCH] feat(ui): add UI_DEFAULT_VERSION and fall back to a
+ prerelease UI
+
+A page load outside /v/, such as the /signup that a device sends the browser
+to, was redirected only to a stable UI version on disk. A server whose devices
+run only prerelease firmware has none, so it answered 404.
+
+UI_DEFAULT_VERSION names a version to download at start and to redirect to.
+Without it, the newest prerelease is used when there is no stable version.
+---
+ docs/self-hosting.md    | 11 +++++-
+ e2e/self-hosted.test.ts | 86 ++++++++++++++++++++++++++++++++++++++++-
+ src/ui.ts               | 51 ++++++++++++++++++++----
+ 3 files changed, 138 insertions(+), 10 deletions(-)
+
+diff --git a/docs/self-hosting.md b/docs/self-hosting.md
+index 690945d..872ac8d 100644
+--- a/docs/self-hosting.md
++++ b/docs/self-hosting.md
+@@ -67,6 +67,7 @@ The server stops at start with a message that names each missing setting.
+ | `ICE_SERVERS` | The STUN servers that the browser and the device use, separated by commas. Empty uses the Cloudflare and Google STUN servers. |
+ | `REAL_IP_HEADER` | The header in which your reverse proxy sends the address of the client, in lowercase, such as `x-real-ip`. |
+ | `UI_DOWNLOAD_URL` | Where the server downloads UI builds from. The default is `https://github.com/jetkvm/kvm/releases/download`. |
++| `UI_DEFAULT_VERSION` | A web UI version, such as `0.5.13`. The server downloads it when it starts, and opens it for an address without `/v/<version>/`. See [Web UI versions](#web-ui-versions). |
+ 
+ These settings are for the hosted JetKVM cloud. Leave them empty:
+ 
+@@ -306,5 +307,11 @@ its firmware, the cloud serves one UI build for each firmware version, under
+ - For a firmware version that has no UI build, such as a development build,
+   the browser keeps the UI version that it has open.
+ 
+-When you open your cloud's address, the server sends you to the newest stable
+-UI version that it has.
++An address without `/v/<version>/`, such as `/signup` or `/devices`, goes to the
++newest stable version that the server has, or to the newest prerelease when it
++has no stable one. Set `UI_DEFAULT_VERSION` to choose the version yourself, for
++example when your devices run only prerelease firmware. It wins over a newer
++stable version. The server starts without waiting for the download. If the
++version is not valid or cannot be downloaded, the log says so, and the server
++behaves as without the setting. It tries a failed download again on a later
++page load, after 10 minutes.
+diff --git a/e2e/self-hosted.test.ts b/e2e/self-hosted.test.ts
+index deaef29..3181543 100644
+--- a/e2e/self-hosted.test.ts
++++ b/e2e/self-hosted.test.ts
+@@ -13,7 +13,7 @@ import { createServer as createHttpServer, request, type Server } from "node:htt
+ import { tmpdir } from "node:os";
+ import path from "node:path";
+ import { gzipSync } from "node:zlib";
+-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
++import { afterAll, afterEach, beforeAll, describe, expect, inject, it, vi } from "vitest";
+ import { api, sha256 } from "./helpers";
+ import { spawnApi, startApi } from "./support";
+ 
+@@ -451,3 +451,87 @@ describe("a self-hosted cloud", () => {
+     });
+   });
+ });
++
++describe("the page load target", () => {
++  const releases = new ReleaseServer();
++  const bundled = path.join(work, "default-bundled");
++  let count = 0;
++  let cloud: SelfHosted | undefined;
++
++  /** A server with its own download folder; `onDisk` are the versions already in it. */
++  async function start(defaultVersion: string | undefined, onDisk: string[] = []) {
++    const dir = path.join(work, `default-${count++}`);
++    for (const version of onDisk) writeBuild(path.join(dir, "v", version), version);
++    const started = await startApi({
++      ...settings(),
++      UI_DOWNLOAD_DIR: dir,
++      UI_DOWNLOAD_URL: releases.url,
++      UI_DEFAULT_VERSION: defaultVersion,
++    });
++    cloud = {
++      ...started,
++      fetch: (p: string, init?: RequestInit) =>
++        fetch(`${started.url}${p}`, { redirect: "manual", ...init }),
++    };
++    return { cloud, dir };
++  }
++
++  const location = async (p: string) =>
++    (await cloud!.fetch(p, { headers: html })).headers.get("location");
++
++  beforeAll(async () => {
++    releases.publish("0.5.13-dev202601020000", tarball("0.5.13-dev202601020000"));
++    await releases.start();
++  });
++
++  afterEach(async () => {
++    if (cloud) await stop(cloud);
++    cloud = undefined;
++  });
++
++  afterAll(() => {
++    releases.server?.close();
++    rmSync(bundled, { recursive: true, force: true });
++  });
++
++  it("is the newest prerelease when there is no stable version", async () => {
++    await start(undefined, ["0.5.13-dev202601010000", "0.5.12-dev202601030000"]);
++    expect(await location("/signup?deviceId=x&returnTo=y")).toBe(
++      "/v/0.5.13-dev202601010000/signup?deviceId=x&returnTo=y",
++    );
++  });
++
++  it("downloads UI_DEFAULT_VERSION at start and prefers it to a stable version", async () => {
++    const version = "0.5.13-dev202601020000";
++    const { dir } = await start(version, ["0.5.14"]);
++    await vi.waitFor(() => expect(existsSync(path.join(dir, "v", version))).toBe(true));
++    for (const p of ["/", "/login", "/devices", "/signup?deviceId=x"]) {
++      expect(await location(p)).toBe(`/v/${version}${p}`);
++    }
++    expect((await cloud!.fetch("/healthz", { headers: html })).status).toBe(200);
++    expect((await cloud!.fetch("/devices")).status).toBe(401);
++    expect((await cloud!.fetch("/v/0.0.1/", { method: "HEAD" })).status).toBe(404);
++  });
++
++  it("waits for the download when there is no other version", async () => {
++    const version = "0.5.13-dev202601020000";
++    await start(version);
++    expect(await location("/login")).toBe(`/v/${version}/login`);
++  });
++
++  it("changes nothing for a version that cannot be downloaded", async () => {
++    await start("0.0.0");
++    expect((await cloud!.fetch("/devices", { headers: html })).status).toBe(401);
++    expect(await (await cloud!.fetch("/", { headers: html })).text()).toBe("OK");
++    const warnings = cloud!.output().match(/No UI for UI_DEFAULT_VERSION 0\.0\.0/g);
++    expect(warnings).toHaveLength(1);
++  });
++
++  it("ignores a value that is not a version", async () => {
++    const requests = releases.requests.length;
++    await start("../..//evil.example.com", ["0.5.13"]);
++    expect(await location("/login")).toBe("/v/0.5.13/login");
++    expect(cloud!.output()).toContain("Ignoring UI_DEFAULT_VERSION");
++    expect(releases.requests.length).toBe(requests);
++  });
++});
+diff --git a/src/ui.ts b/src/ui.ts
+index f33d204..f6b1169 100644
+--- a/src/ui.ts
++++ b/src/ui.ts
+@@ -16,6 +16,10 @@ import semver from "semver";
+  *   UI_DIR           builds that come with the image, in <UI_DIR>/v/<version>/; read only
+  *   UI_DOWNLOAD_DIR  where a version that is not on disk is downloaded to
+  *   UI_DOWNLOAD_URL  where it is downloaded from, the kvm GitHub releases by default
++ *   UI_DEFAULT_VERSION  the version that a page load outside /v/ goes to, fetched at start
++ *
++ * Without UI_DEFAULT_VERSION, such a page load goes to the newest stable version
++ * on disk, or to the newest prerelease when there is no stable one.
+  *
+  * The hosted cloud sets none of them and serves no UI.
+  */
+@@ -34,9 +38,10 @@ function isUiVersion(version: string): boolean {
+   return version.length <= 64 && semver.valid(version) === version;
+ }
+ 
+-/** The highest version without a prerelease tag, or undefined. */
++/** The highest stable version, else the highest prerelease; undefined if there is none. */
+ function newest(versions: Iterable<string>): string | undefined {
+-  return semver.rsort([...versions].filter(v => !semver.prerelease(v)))[0];
++  const sorted = semver.rsort([...versions]);
++  return sorted.find(v => !semver.prerelease(v)) ?? sorted[0];
+ }
+ 
+ /**
+@@ -139,12 +144,25 @@ export function cloudUi(): RequestHandler | undefined {
+     env.UI_DOWNLOAD_URL || "https://github.com/jetkvm/kvm/releases/download"
+   ).replace(/\/+$/, "");
+ 
++  let defaultVersion = env.UI_DEFAULT_VERSION || undefined;
++  if (defaultVersion && !isUiVersion(defaultVersion)) {
++    console.warn(
++      `[ui] Ignoring UI_DEFAULT_VERSION: ${JSON.stringify(defaultVersion)} is not a version such as 0.5.13`,
++    );
++    defaultVersion = undefined;
++  }
++
+   const versions = new Map<string, string>(); // version → its folder
+   if (env.UI_DIR) scan(env.UI_DIR, versions, false);
+   if (downloadDir) {
+     mkdirSync(path.join(downloadDir, "v"), { recursive: true });
+     scan(downloadDir, versions, true);
+   }
++  if (defaultVersion && !downloadDir && !versions.has(defaultVersion)) {
++    console.warn(
++      `[ui] No UI for UI_DEFAULT_VERSION ${defaultVersion}: it is not in UI_DIR, and UI_DOWNLOAD_DIR is not set`,
++    );
++  }
+   if (versions.size === 0 && !downloadDir) return undefined;
+   let latest = newest(versions.keys());
+   console.log(
+@@ -199,7 +217,8 @@ export function cloudUi(): RequestHandler | undefined {
+           const cause = error.cause
+             ? ` (${error.cause.code ?? error.cause.message})`
+             : "";
+-          console.warn(`[ui] No UI for ${version}: ${error.message}${cause}`);
++          const setting = version === defaultVersion ? "UI_DEFAULT_VERSION " : "";
++          console.warn(`[ui] No UI for ${setting}${version}: ${error.message}${cause}`);
+         })
+         .finally(() => downloads.delete(version));
+       downloads.set(version, pending);
+@@ -208,6 +227,22 @@ export function cloudUi(): RequestHandler | undefined {
+     return versions.get(version);
+   }
+ 
++  /**
++   * The version that a page load outside /v/ goes to; always one that is on disk.
++   * A default that is not on disk is downloaded, again after a failure, and only
++   * waited for when there is no other version to go to.
++   */
++  async function redirectVersion(): Promise<string | undefined> {
++    if (defaultVersion && !versions.has(defaultVersion)) {
++      const loading = folder(defaultVersion);
++      if (!latest) await loading;
++    }
++    return defaultVersion && versions.has(defaultVersion) ? defaultVersion : latest;
++  }
++
++  // In the background: the server does not wait for it to start
++  if (defaultVersion) void folder(defaultVersion);
++
+   return async (req: Request, res: Response, next: NextFunction) => {
+     if (req.method !== "GET" && req.method !== "HEAD") return next();
+     const navigation = (req.headers.accept ?? "").includes("text/html");
+@@ -216,8 +251,9 @@ export function cloudUi(): RequestHandler | undefined {
+     const versioned = /^\/v\/([^/]*)(\/.*)?$/.exec(req.path);
+     if (!versioned) {
+       // The UI and the API share /, /devices and /devices/:id: a page load gets the UI
+-      if (req.method === "GET" && navigation && latest && !API_ONLY.test(req.path)) {
+-        return res.redirect(302, `/v/${latest}${req.url}`);
++      if (req.method === "GET" && navigation && !API_ONLY.test(req.path)) {
++        const target = await redirectVersion();
++        if (target) return res.redirect(302, `/v/${target}${req.url}`);
+       }
+       return next();
+     }
+@@ -227,8 +263,9 @@ export function cloudUi(): RequestHandler | undefined {
+     if (!dir) {
+       // The UI sends HEAD /v/<version>/ to ask if a version is published: it must get 404.
+       // A page load goes to a version that is on disk, so it is not redirected again.
+-      if (req.method === "GET" && navigation && latest) {
+-        return res.redirect(302, `/v/${latest}${rest ?? "/"}${query}`);
++      if (req.method === "GET" && navigation) {
++        const target = await redirectVersion();
++        if (target) return res.redirect(302, `/v/${target}${rest ?? "/"}${query}`);
+       }
+       return res.sendStatus(404);
+     }
+-- 
+2.53.0
+
