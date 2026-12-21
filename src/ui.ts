@@ -16,6 +16,10 @@ import semver from "semver";
  *   UI_DIR           builds that come with the image, in <UI_DIR>/v/<version>/; read only
  *   UI_DOWNLOAD_DIR  where a version that is not on disk is downloaded to
  *   UI_DOWNLOAD_URL  where it is downloaded from, the kvm GitHub releases by default
+ *   UI_DEFAULT_VERSION  the version that a page load outside /v/ goes to, fetched at start
+ *
+ * Without UI_DEFAULT_VERSION, such a page load goes to the newest stable version
+ * on disk, or to the newest prerelease when there is no stable one.
  *
  * The hosted cloud sets none of them and serves no UI.
  */
@@ -24,8 +28,11 @@ const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
 const MAX_UNPACKED_BYTES = 256 * 1024 * 1024;
 const MAX_PARALLEL_DOWNLOADS = 2;
 const RETRY_FAILED_DOWNLOAD_MS = 10 * 60 * 1000;
-// Paths that a browser opens, but that belong to the API only
-const API_ONLY = /^\/(oidc|healthz|releases)(\/|$)/;
+// How long a page load waits for UI_DEFAULT_VERSION when there is no other version
+const DEFAULT_WAIT_MS = 10 * 1000;
+// Paths that a browser opens, but that belong to the API only; in any case of
+// letters, as the API's routes match
+const API_ONLY = /^\/(oidc|healthz|releases)(\/|$)/i;
 
 const gunzip = promisify(gunzipCallback);
 
@@ -34,9 +41,42 @@ function isUiVersion(version: string): boolean {
   return version.length <= 64 && semver.valid(version) === version;
 }
 
-/** The highest version without a prerelease tag, or undefined. */
+/** The highest stable version, else the highest prerelease; undefined if there is none. */
 function newest(versions: Iterable<string>): string | undefined {
-  return semver.rsort([...versions].filter(v => !semver.prerelease(v)))[0];
+  const sorted = semver.rsort([...versions]);
+  return sorted.find(v => !semver.prerelease(v)) ?? sorted[0];
+}
+
+/**
+ * The part of a request's path that a redirect to a version carries over, without
+ * any /v/<version> before it. Undefined unless it is plain, so that it means the
+ * same to every reader: no backslash, no empty or dot segment, no encoded slash
+ * or backslash.
+ */
+function carriedPath(url: string): string | undefined {
+  const rest = url.split("?", 1)[0].replace(/^\/v\/[^/]*/, "") || "/";
+  const plain =
+    rest.startsWith("/") &&
+    !/\\|\/\/|%2f|%5c/i.test(rest) &&
+    !rest.split("/").some(segment => /^(\.|%2e){1,2}$/i.test(segment));
+  return plain ? rest : undefined;
+}
+
+/**
+ * Redirects a request to its carried path under /v/<version>/, with its query as
+ * it is. False, with no answer sent, if there is no plain path to carry or the
+ * result would leave that folder.
+ */
+function redirectToVersion(req: Request, res: Response, version: string): boolean {
+  const rest = carriedPath(req.url);
+  if (rest === undefined) return false;
+  const target = `/v/${version}${rest}`;
+  if (!new URL(target, "http://localhost").pathname.startsWith(`/v/${version}/`)) {
+    return false;
+  }
+  const query = req.url.indexOf("?");
+  res.redirect(302, query < 0 ? target : target + req.url.slice(query));
+  return true;
 }
 
 /**
@@ -139,11 +179,24 @@ export function cloudUi(): RequestHandler | undefined {
     env.UI_DOWNLOAD_URL || "https://github.com/jetkvm/kvm/releases/download"
   ).replace(/\/+$/, "");
 
+  let defaultVersion = env.UI_DEFAULT_VERSION || undefined;
+  if (defaultVersion && !isUiVersion(defaultVersion)) {
+    console.warn(
+      `[ui] Ignoring UI_DEFAULT_VERSION: ${JSON.stringify(defaultVersion)} is not a version such as 0.5.13`,
+    );
+    defaultVersion = undefined;
+  }
+
   const versions = new Map<string, string>(); // version → its folder
   if (env.UI_DIR) scan(env.UI_DIR, versions, false);
   if (downloadDir) {
     mkdirSync(path.join(downloadDir, "v"), { recursive: true });
     scan(downloadDir, versions, true);
+  }
+  if (defaultVersion && !downloadDir && !versions.has(defaultVersion)) {
+    console.warn(
+      `[ui] No UI for UI_DEFAULT_VERSION ${defaultVersion}: it is not in UI_DIR, and UI_DOWNLOAD_DIR is not set`,
+    );
   }
   if (versions.size === 0 && !downloadDir) return undefined;
   let latest = newest(versions.keys());
@@ -153,6 +206,8 @@ export function cloudUi(): RequestHandler | undefined {
 
   const downloads = new Map<string, Promise<void>>();
   const failed = new LRUCache<string, true>({ max: 1000, ttl: RETRY_FAILED_DOWNLOAD_MS });
+  // Kept apart from `failed`, which requests for other versions can fill up
+  let retryDefaultAt = 0;
 
   async function download(version: string, dir: string) {
     const name = `jetkvm-cloud-ui-${version}.tar.gz`;
@@ -182,11 +237,14 @@ export function cloudUi(): RequestHandler | undefined {
   async function folder(version: string): Promise<string | undefined> {
     if (!isUiVersion(version)) return undefined;
     const known = versions.get(version);
-    if (known || !downloadDir || failed.has(version)) return known;
+    const isDefault = version === defaultVersion;
+    const coolingDown = isDefault ? Date.now() < retryDefaultAt : failed.has(version);
+    if (known || !downloadDir || coolingDown) return known;
 
     let pending = downloads.get(version);
     if (!pending) {
-      if (downloads.size >= MAX_PARALLEL_DOWNLOADS) return undefined;
+      // The default is not held back by the downloads that requests ask for
+      if (!isDefault && downloads.size >= MAX_PARALLEL_DOWNLOADS) return undefined;
       pending = download(version, downloadDir)
         .then(() => {
           versions.set(version, path.join(downloadDir, "v", version));
@@ -194,12 +252,14 @@ export function cloudUi(): RequestHandler | undefined {
           console.log(`[ui] Downloaded the UI of ${version}`);
         })
         .catch(error => {
-          failed.set(version, true);
+          if (isDefault) retryDefaultAt = Date.now() + RETRY_FAILED_DOWNLOAD_MS;
+          else failed.set(version, true);
           // fetch puts the network error, such as ENOTFOUND, in the cause
           const cause = error.cause
             ? ` (${error.cause.code ?? error.cause.message})`
             : "";
-          console.warn(`[ui] No UI for ${version}: ${error.message}${cause}`);
+          const setting = isDefault ? "UI_DEFAULT_VERSION " : "";
+          console.warn(`[ui] No UI for ${setting}${version}: ${error.message}${cause}`);
         })
         .finally(() => downloads.delete(version));
       downloads.set(version, pending);
@@ -208,16 +268,48 @@ export function cloudUi(): RequestHandler | undefined {
     return versions.get(version);
   }
 
+  /**
+   * Answers a page load with a redirect to a version that is on disk. A default
+   * that is not on disk is downloaded, again after a failure. It is waited for
+   * only when there is no other version, and not for long: the answer is then
+   * 503 and the download carries on. False, with no answer sent, if there is no
+   * version to go to or the path is not plain.
+   */
+  async function openUi(req: Request, res: Response): Promise<boolean> {
+    if (carriedPath(req.url) === undefined) return false;
+    if (defaultVersion && !versions.has(defaultVersion)) {
+      const loading = folder(defaultVersion);
+      if (!latest) {
+        let timer: NodeJS.Timeout | undefined;
+        const timeout = new Promise(resolve => {
+          timer = setTimeout(resolve, DEFAULT_WAIT_MS);
+        });
+        await Promise.race([loading, timeout]);
+        clearTimeout(timer);
+        if (downloads.has(defaultVersion) && !latest) {
+          res.set({ "Retry-After": "10", "Cache-Control": "no-store" });
+          res.status(503).type("text").send("The web UI is downloading. Try again soon.");
+          return true;
+        }
+      }
+    }
+    const version =
+      defaultVersion && versions.has(defaultVersion) ? defaultVersion : latest;
+    return version !== undefined && redirectToVersion(req, res, version);
+  }
+
+  // In the background: the server does not wait for it to start
+  if (defaultVersion) void folder(defaultVersion);
+
   return async (req: Request, res: Response, next: NextFunction) => {
     if (req.method !== "GET" && req.method !== "HEAD") return next();
     const navigation = (req.headers.accept ?? "").includes("text/html");
-    const query = req.url.slice(req.path.length);
 
     const versioned = /^\/v\/([^/]*)(\/.*)?$/.exec(req.path);
     if (!versioned) {
       // The UI and the API share /, /devices and /devices/:id: a page load gets the UI
-      if (req.method === "GET" && navigation && latest && !API_ONLY.test(req.path)) {
-        return res.redirect(302, `/v/${latest}${req.url}`);
+      if (req.method === "GET" && navigation && !API_ONLY.test(req.path)) {
+        if (await openUi(req, res)) return;
       }
       return next();
     }
@@ -227,12 +319,17 @@ export function cloudUi(): RequestHandler | undefined {
     if (!dir) {
       // The UI sends HEAD /v/<version>/ to ask if a version is published: it must get 404.
       // A page load goes to a version that is on disk, so it is not redirected again.
-      if (req.method === "GET" && navigation && latest) {
-        return res.redirect(302, `/v/${latest}${rest ?? "/"}${query}`);
+      if (req.method === "GET" && navigation) {
+        if (await openUi(req, res)) return;
+        // Not a plain path: no redirect
+        if (carriedPath(req.url) === undefined) return next();
       }
       return res.sendStatus(404);
     }
-    if (rest === undefined) return res.redirect(302, `/v/${version}/${query}`);
+    if (rest === undefined) {
+      if (!redirectToVersion(req, res, version)) next();
+      return;
+    }
 
     // Helmet's Content-Security-Policy blocks the UI's inline script. The hosted cloud sends none.
     res.removeHeader("Content-Security-Policy");

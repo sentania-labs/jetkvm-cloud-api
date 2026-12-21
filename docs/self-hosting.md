@@ -67,6 +67,7 @@ The server stops at start with a message that names each missing setting.
 | `ICE_SERVERS` | The STUN servers that the browser and the device use, separated by commas. Empty uses the Cloudflare and Google STUN servers. |
 | `REAL_IP_HEADER` | The header in which your reverse proxy sends the address of the client, in lowercase, such as `x-real-ip`. |
 | `UI_DOWNLOAD_URL` | Where the server downloads UI builds from. The default is `https://github.com/jetkvm/kvm/releases/download`. |
+| `UI_DEFAULT_VERSION` | A web UI version, such as `0.5.13`. The server downloads it when it starts, and opens it for an address without `/v/<version>/`. See [Web UI versions](#web-ui-versions). |
 
 These settings are for the hosted JetKVM cloud. Leave them empty:
 
@@ -306,5 +307,13 @@ its firmware, the cloud serves one UI build for each firmware version, under
 - For a firmware version that has no UI build, such as a development build,
   the browser keeps the UI version that it has open.
 
-When you open your cloud's address, the server sends you to the newest stable
-UI version that it has.
+An address without `/v/<version>/`, such as `/signup` or `/devices`, goes to the
+newest stable version that the server has, or to the newest prerelease when it
+has no stable one. Set `UI_DEFAULT_VERSION` to choose the version yourself, for
+example when your devices run only prerelease firmware. It wins over a newer
+stable version. The server starts without waiting for the download. While there
+is no other version to open, a page load waits up to 10 seconds for it, and then
+answers 503 with `Retry-After`: load the page again. If the
+version is not valid or cannot be downloaded, the log says so, and the server
+behaves as without the setting. It tries a failed download again on a later
+page load, after 10 minutes.

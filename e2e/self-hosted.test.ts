@@ -13,7 +13,7 @@ import { createServer as createHttpServer, request, type Server } from "node:htt
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, inject, it, vi } from "vitest";
 import { api, sha256 } from "./helpers";
 import { spawnApi, startApi } from "./support";
 
@@ -71,6 +71,17 @@ class ReleaseServer {
   requests: string[] = [];
   server!: Server;
   url = "";
+  private gates = new Map<string, Promise<void>>();
+
+  /** Keeps the requests for a version unanswered until the returned function is called. */
+  hold(version: string): () => void {
+    let release!: () => void;
+    this.gates.set(version, new Promise<void>(resolve => (release = resolve)));
+    return () => {
+      this.gates.delete(version);
+      release();
+    };
+  }
 
   /** Publishes a UI build as the release would, with the .sha256 file. */
   publish(version: string, archive: Buffer, hash = sha256(archive)) {
@@ -87,10 +98,11 @@ class ReleaseServer {
   }
 
   async start() {
-    this.server = createHttpServer((req, res) => {
+    this.server = createHttpServer(async (req, res) => {
       const url = req.url!;
       this.requests.push(url);
       res.on("error", () => {});
+      await this.gates.get(url.split("/release/")[1]?.split("/")[0] ?? "");
       // GitHub answers a release download with a redirect to its storage
       if (url.startsWith("/release/") && url.endsWith(".tar.gz") && this.files.has(url)) {
         res.writeHead(302, { location: `/storage${url}` }).end();
@@ -159,6 +171,9 @@ function rawStatus(url: string, rawPath: string): Promise<number> {
 }
 
 const downloaded = () => readdirSync(path.join(downloadDir, "v")).sort();
+
+// Both suites with releases write their tarballs here
+afterAll(() => rmSync(work, { recursive: true, force: true }));
 
 describe("the API without UI builds", () => {
   it("answers page loads as before", async () => {
@@ -230,7 +245,6 @@ describe("a self-hosted cloud", () => {
   afterAll(async () => {
     if (cloud) await stop(cloud);
     releases.server?.close();
-    rmSync(work, { recursive: true, force: true });
   });
 
   describe("without R2 and Cloudflare", () => {
@@ -449,5 +463,188 @@ describe("a self-hosted cloud", () => {
       const response = await cloud.fetch("/", { headers: html });
       expect(response.headers.get("location")).toBe("/v/0.7.0/");
     });
+  });
+});
+
+describe("the page load target", () => {
+  const releases = new ReleaseServer();
+  const version = "0.5.13-dev202601020000";
+  let root: string; // the previous suite removes its own folder
+  let count = 0;
+  let cloud: SelfHosted | undefined;
+  let release: (() => void) | undefined;
+
+  /** A server with its own download folder; `onDisk` are the versions already in it. */
+  async function start(defaultVersion: string | undefined, onDisk: string[] = []) {
+    const dir = path.join(root, `${count++}`);
+    for (const v of onDisk) writeBuild(path.join(dir, "v", v), v);
+    const started = await startApi({
+      ...settings(),
+      UI_DOWNLOAD_DIR: dir,
+      UI_DOWNLOAD_URL: releases.url,
+      UI_DEFAULT_VERSION: defaultVersion,
+    });
+    cloud = {
+      ...started,
+      fetch: (p: string, init?: RequestInit) =>
+        fetch(`${started.url}${p}`, { redirect: "manual", ...init }),
+    };
+    return cloud;
+  }
+
+  const page = (p: string) => cloud!.fetch(p, { headers: html });
+  const location = async (p: string) => (await page(p)).headers.get("location");
+
+  /** The status and Location of a page load with the path sent exactly as written. */
+  const raw = (rawPath: string) =>
+    new Promise<[number, string | undefined]>((resolve, reject) => {
+      request(cloud!.url, { path: rawPath, headers: html }, res => {
+        res.resume();
+        resolve([res.statusCode!, res.headers.location]);
+      })
+        .on("error", reject)
+        .end();
+    });
+
+  beforeAll(async () => {
+    root = mkdtempSync(path.join(tmpdir(), "cloud-api-e2e-ui-default-"));
+    for (const v of [version, "0.5.5"]) releases.publish(v, tarball(v));
+    await releases.start();
+  });
+
+  afterEach(async () => {
+    release?.();
+    release = undefined;
+    if (cloud) await stop(cloud);
+    cloud = undefined;
+  });
+
+  afterAll(() => {
+    releases.server?.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it("is the newest prerelease when there is no stable version", async () => {
+    await start(undefined, ["0.5.13-dev202601010000", "0.5.12-dev202601030000"]);
+    expect(await location("/signup?deviceId=x&returnTo=y")).toBe(
+      "/v/0.5.13-dev202601010000/signup?deviceId=x&returnTo=y",
+    );
+  });
+
+  it("answers other requests while the default downloads, and a page load with 503", async () => {
+    const before = releases.archiveRequests(version);
+    release = releases.hold(version);
+    await start(version);
+
+    // Waits for the same download as the one that started with the server
+    const versioned = page(`/v/${version}/`);
+    const started = Date.now();
+    let answered = false;
+    const waiting = page("/signup?deviceId=x").finally(() => (answered = true));
+    expect((await cloud!.fetch("/healthz")).status).toBe(200);
+    expect((await cloud!.fetch("/v/not-a-version/", { method: "HEAD" })).status).toBe(
+      404,
+    );
+    expect(answered).toBe(false);
+
+    const unavailable = await waiting;
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.headers.get("retry-after")).toBe("10");
+    expect(Date.now() - started).toBeGreaterThan(9000);
+    expect((await cloud!.fetch("/v/0.5.5/", { method: "HEAD" })).status).toBe(200);
+
+    release();
+    expect((await versioned).status).toBe(200);
+    expect(await location("/signup?deviceId=x")).toBe(`/v/${version}/signup?deviceId=x`);
+    expect(releases.archiveRequests(version)).toBe(before + 1);
+  });
+
+  it("holds a page load until the default arrives", async () => {
+    release = releases.hold(version);
+    await start(version);
+    let answered = false;
+    const waiting = location("/login").finally(() => (answered = true));
+    await new Promise(resolve => setTimeout(resolve, 500));
+    expect(answered).toBe(false);
+    release();
+    expect(await waiting).toBe(`/v/${version}/login`);
+  });
+
+  it("goes to a stable version while the default downloads, then to the default", async () => {
+    release = releases.hold(version);
+    await start(version, ["0.5.14"]);
+    expect(await location("/login")).toBe("/v/0.5.14/login");
+    release();
+    await vi.waitFor(async () =>
+      expect(await location("/login")).toBe(`/v/${version}/login`),
+    );
+    for (const p of ["/", "/devices", "/signup?deviceId=x"]) {
+      expect(await location(p)).toBe(`/v/${version}${p}`);
+    }
+    expect((await cloud!.fetch("/devices")).status).toBe(401);
+    expect((await cloud!.fetch("/v/0.0.1/", { method: "HEAD" })).status).toBe(404);
+  });
+
+  it("falls back when the default cannot be downloaded, and does not try again at once", async () => {
+    await start("0.0.0", ["0.5.14"]);
+    expect(await location("/login")).toBe("/v/0.5.14/login");
+    await vi.waitFor(() => expect(cloud!.output()).toContain("No UI for"));
+    const requests = releases.requests.length;
+    expect(await location("/login")).toBe("/v/0.5.14/login");
+    expect((await cloud!.fetch("/v/0.0.0/", { method: "HEAD" })).status).toBe(404);
+    expect(releases.requests.length).toBe(requests);
+    const warnings = cloud!.output().match(/No UI for UI_DEFAULT_VERSION 0\.0\.0/g);
+    expect(warnings).toHaveLength(1);
+  });
+
+  it("changes nothing for a failed default when there is no other version", async () => {
+    await start("0.0.0");
+    expect((await page("/devices")).status).toBe(401);
+    expect(await (await page("/")).text()).toBe("OK");
+  });
+
+  it("leaves the API's own paths to the API, in any case of letters", async () => {
+    await start(undefined, ["0.5.14"]);
+    for (const p of ["/healthz", "/HEALTHZ", "/Healthz", "/OIDC/config"]) {
+      const response = await page(p);
+      expect([p, response.status]).toEqual([p, 200]);
+    }
+  });
+
+  it("redirects only a plain path, and only once", async () => {
+    await start(undefined, ["0.5.14"]);
+    for (const p of [
+      "//evil.example.com",
+      "/a//b",
+      "/\\evil.example.com",
+      "/a%2Fb",
+      "/a%5cb",
+      "/..",
+      "/a/../../b",
+      "/%2e%2E/b",
+      "/a/.",
+    ]) {
+      for (const sent of [p, `/v/0.0.1${p}`]) {
+        const [status, target] = await raw(sent);
+        expect([sent, status, target]).toEqual([sent, expect.any(Number), undefined]);
+        expect(status).not.toBe(302);
+      }
+    }
+
+    const query = "?returnTo=http%3A%2F%2F192.0.2.1%2F..%2F&x=//\\";
+    const [status, target] = await raw(`/v/0.0.1/signup${query}`);
+    expect(status).toBe(302);
+    expect(target).toMatch(
+      /^\/v\/0\.5\.14\/signup\?returnTo=http%3A%2F%2F192\.0\.2\.1%2F\.\.%2F&x=\/\//,
+    );
+    expect((await raw(target!))[0]).toBe(200);
+  });
+
+  it("ignores a value that is not a version", async () => {
+    const requests = releases.requests.length;
+    await start("../..//evil.example.com", ["0.5.13"]);
+    expect(await location("/login")).toBe("/v/0.5.13/login");
+    expect(cloud!.output()).toContain("Ignoring UI_DEFAULT_VERSION");
+    expect(releases.requests.length).toBe(requests);
   });
 });
