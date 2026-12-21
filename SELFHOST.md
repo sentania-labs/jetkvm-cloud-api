@@ -6,14 +6,32 @@ its own: only the build, in `.github/selfhost/` and
 `.github/workflows/selfhost-image.yml`.
 
 - `.github/selfhost/prs.txt` names the PRs merged on top of `dev`, in order.
-- The workflow runs daily and on demand. It merges, builds the image the
-  Dockerfile defines (linux/amd64) and pushes `ghcr.io/sentania-labs/jetkvm-cloud`
-  with the tags `dev-<dev sha>-<date>-<inputs hash>`, `inputs-<inputs hash>` and
-  `latest`. The job summary prints the digest; pin that.
-- A conflict, a PR that is gone or closed, or a failed build fails the run and
-  publishes nothing. If the dev sha and the PR heads are those of the last
-  published image, nothing is built again.
+- The workflow runs daily and on demand. The `build` job merges and builds the
+  image the Dockerfile defines (linux/amd64) with read-only permissions and no
+  registry login, and hands over a tarball. The `publish` job, which never runs
+  the merged code, runs only on this fork's `selfhost` branch. It checks that the
+  PR heads have not moved, then pushes `ghcr.io/sentania-labs/jetkvm-cloud` with
+  the tags `dev-<dev sha>-<date>-<inputs hash>`, `latest` and, last,
+  `inputs-<inputs hash>` (the SHA-256 of the inputs). The job summary prints the
+  digest; pin that.
+- A conflict, a PR that is gone, closed or already in dev, or a failed build
+  fails the run and publishes nothing. If `inputs-<hash>` exists and `latest`
+  is on it, nothing is published; if `latest` has moved elsewhere since, it is
+  moved back.
 - A pull request to this fork builds without publishing.
+
+## Things to know
+
+- Tags cannot be pushed in one step. A run that stops half way can leave the
+  dated tag or `latest` updated without `inputs-<hash>`; run it again and it
+  publishes the same inputs again.
+- Listing a PR trusts its future commits: whatever the PR head and upstream
+  `dev` contain at build time is in the image. Deployments should pin the
+  digest and move it on purpose.
+- GitHub turns off scheduled workflows in a public repository after 60 days
+  without activity. If the daily run stops, enable the workflow again on the
+  Actions tab (or push any commit) and check now and then that the last
+  successful run is recent.
 
 The image bundles no cloud UI. The firmware build of the matching kvm fork
 publishes the UI of each firmware version; point the server at it with
