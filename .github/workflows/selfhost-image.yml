@@ -1,0 +1,101 @@
+name: Selfhost image
+
+# Upstream dev plus the open upstream PRs in .github/selfhost/prs.txt, built
+# into an image. See SELFHOST.md.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/selfhost/**
+      - .github/workflows/selfhost-image.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selfhost-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    # A pull request builds only; no login, no push, no secrets.
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/sentania-labs/jetkvm-cloud
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The workspace becomes upstream dev, so keep the script and list apart
+      - name: Merge upstream dev and the listed PRs
+        run: |
+          cp -r .github/selfhost "$RUNNER_TEMP/selfhost"
+          bash "$RUNNER_TEMP/selfhost/merge-prs.sh" "$RUNNER_TEMP/inputs.txt"
+          cat "$RUNNER_TEMP/inputs.txt"
+          dev=$(awk '$1 == "dev" { print $2 }' "$RUNNER_TEMP/inputs.txt")
+          {
+            echo "INPUTS_HASH=$(sha256sum "$RUNNER_TEMP/inputs.txt" | cut -c1-16)"
+            echo "TAG=dev-${dev:0:7}-$(date -u +%Y%m%d)-$(sha256sum "$RUNNER_TEMP/inputs.txt" | cut -c1-6)"
+          } >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to ghcr.io
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # The same dev sha and PR heads as the last published image: nothing to do
+      - name: Skip if these inputs are already published
+        id: seen
+        if: env.PUBLISH == 'true'
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:inputs-$INPUTS_HASH" > /dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "Inputs $INPUTS_HASH are already published as $IMAGE:inputs-$INPUTS_HASH; nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build and push
+        id: build
+        if: steps.seen.outputs.published != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: ${{ env.PUBLISH == 'true' }}
+          load: ${{ env.PUBLISH != 'true' }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.TAG }}
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:inputs-${{ env.INPUTS_HASH }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        if: env.PUBLISH == 'true' && steps.seen.outputs.published != 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Published"
+            echo
+            echo "Pin by digest: \`$IMAGE@$DIGEST\`"
+            echo
+            echo "Tags: \`$TAG\`, \`latest\`, \`inputs-$INPUTS_HASH\`"
+            echo
+            echo '```'
+            cat "$RUNNER_TEMP/inputs.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

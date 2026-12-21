@@ -1,0 +1,8 @@
+# Upstream pull requests (jetkvm/cloud-api) merged on top of upstream dev, in order.
+# One number per line; text after # is a comment.
+#
+# To drop one: delete its line (or comment it out). Do that when upstream has
+# merged it: the build then fails with "already merged" until you do.
+# A PR stacked on another must come after it.
+108  # sign in with any OIDC provider (OIDC_ISSUER, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET)
+109  # image that also serves the cloud UI (stacked on 108)
