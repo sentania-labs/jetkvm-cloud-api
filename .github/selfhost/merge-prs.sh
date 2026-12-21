@@ -1,6 +1,7 @@
 #!/bin/bash
 # Merges upstream dev and then each PR in prs.txt into the current checkout,
-# detached, and writes the inputs (dev sha, PR head shas) to $1.
+# detached, applies the patches in patches/ in file name order, and writes the
+# inputs (dev sha, PR head shas, patch hashes) to $1.
 # Needs git, gh and jq (GH_TOKEN for rate limits). Run from a clone of the fork.
 set -euo pipefail
 
@@ -28,6 +29,35 @@ while IFS= read -r line; do
   done
   prs+=("$line")
 done <<< "$raw"
+
+# The patches too are checked and copied now: the checkout below may remove them
+patch_dir=$(dirname "$0")/patches
+patch_copy=$(mktemp -d)
+trap 'rm -rf -- "$patch_copy"' EXIT
+patches=()
+if [ -e "$patch_dir" ] || [ -L "$patch_dir" ]; then
+  [ -d "$patch_dir" ] && [ ! -L "$patch_dir" ] || {
+    echo "::error::$patch_dir is not a folder"
+    exit 1
+  }
+  # An unreadable folder would otherwise look empty
+  [ -r "$patch_dir" ] && [ -x "$patch_dir" ] || {
+    echo "::error::$patch_dir cannot be read"
+    exit 1
+  }
+  shopt -s nullglob dotglob
+  export LC_ALL=C # the order of the glob
+  for file in "$patch_dir"/*; do
+    name=${file##*/}
+    if [[ ! $name =~ ^[0-9]{4}-[A-Za-z0-9._-]+\.patch$ ]] || [ ! -f "$file" ] || [ -L "$file" ] || [ ! -s "$file" ]; then
+      echo "::error::$patch_dir/$name is not a patch file named like 0001-what-it-does.patch"
+      exit 1
+    fi
+    cp -- "$file" "$patch_copy/$name"
+    patches+=("$name")
+  done
+  shopt -u nullglob dotglob
+fi
 
 if git remote get-url upstream > /dev/null 2>&1; then
   [ "$(git remote get-url upstream)" = "$URL" ] || {
@@ -75,4 +105,14 @@ for pr in ${prs[@]+"${prs[@]}"}; do
     exit 1
   fi
   echo "pr$pr $head" >> "$INPUTS"
+done
+
+for name in ${patches[@]+"${patches[@]}"}; do
+  sum=$(sha256sum "$patch_copy/$name" | cut -d' ' -f1)
+  if ! git am --quiet "$patch_copy/$name"; then
+    git am --abort || true
+    echo "::error::patch $name does not apply on top of dev and the listed PRs: update or drop it in .github/selfhost/patches/"
+    exit 1
+  fi
+  echo "patch $name $sum" >> "$INPUTS"
 done

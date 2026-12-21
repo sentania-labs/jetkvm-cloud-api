@@ -1,0 +1,514 @@
+From 98d17d913c91c92e4de77dccc06746e352fd6193 Mon Sep 17 00:00:00 2001
+From: sentania <scottb@sentania.net>
+Date: Mon, 21 Dec 2026 16:05:44 -0600
+Subject: [PATCH] feat(ui): add UI_DEFAULT_VERSION and fall back to a
+ prerelease UI
+
+A page load outside /v/, such as the /signup that a device sends the browser
+to, was redirected only to a stable UI version on disk. A server whose devices
+run only prerelease firmware has none, so it answered 404.
+
+UI_DEFAULT_VERSION names a version to download at start and to redirect to.
+Without it, the newest prerelease is used when there is no stable version.
+---
+ docs/self-hosting.md    |  13 ++-
+ e2e/self-hosted.test.ts | 203 +++++++++++++++++++++++++++++++++++++++-
+ src/ui.ts               | 125 ++++++++++++++++++++++---
+ 3 files changed, 322 insertions(+), 19 deletions(-)
+
+diff --git a/docs/self-hosting.md b/docs/self-hosting.md
+index 690945d..ea1dca0 100644
+--- a/docs/self-hosting.md
++++ b/docs/self-hosting.md
+@@ -67,6 +67,7 @@ The server stops at start with a message that names each missing setting.
+ | `ICE_SERVERS` | The STUN servers that the browser and the device use, separated by commas. Empty uses the Cloudflare and Google STUN servers. |
+ | `REAL_IP_HEADER` | The header in which your reverse proxy sends the address of the client, in lowercase, such as `x-real-ip`. |
+ | `UI_DOWNLOAD_URL` | Where the server downloads UI builds from. The default is `https://github.com/jetkvm/kvm/releases/download`. |
++| `UI_DEFAULT_VERSION` | A web UI version, such as `0.5.13`. The server downloads it when it starts, and opens it for an address without `/v/<version>/`. See [Web UI versions](#web-ui-versions). |
+ 
+ These settings are for the hosted JetKVM cloud. Leave them empty:
+ 
+@@ -306,5 +307,13 @@ its firmware, the cloud serves one UI build for each firmware version, under
+ - For a firmware version that has no UI build, such as a development build,
+   the browser keeps the UI version that it has open.
+ 
+-When you open your cloud's address, the server sends you to the newest stable
+-UI version that it has.
++An address without `/v/<version>/`, such as `/signup` or `/devices`, goes to the
++newest stable version that the server has, or to the newest prerelease when it
++has no stable one. Set `UI_DEFAULT_VERSION` to choose the version yourself, for
++example when your devices run only prerelease firmware. It wins over a newer
++stable version. The server starts without waiting for the download. While there
++is no other version to open, a page load waits up to 10 seconds for it, and then
++answers 503 with `Retry-After`: load the page again. If the
++version is not valid or cannot be downloaded, the log says so, and the server
++behaves as without the setting. It tries a failed download again on a later
++page load, after 10 minutes.
+diff --git a/e2e/self-hosted.test.ts b/e2e/self-hosted.test.ts
+index deaef29..167edf9 100644
+--- a/e2e/self-hosted.test.ts
++++ b/e2e/self-hosted.test.ts
+@@ -13,7 +13,7 @@ import { createServer as createHttpServer, request, type Server } from "node:htt
+ import { tmpdir } from "node:os";
+ import path from "node:path";
+ import { gzipSync } from "node:zlib";
+-import { afterAll, beforeAll, describe, expect, inject, it } from "vitest";
++import { afterAll, afterEach, beforeAll, describe, expect, inject, it, vi } from "vitest";
+ import { api, sha256 } from "./helpers";
+ import { spawnApi, startApi } from "./support";
+ 
+@@ -71,6 +71,17 @@ class ReleaseServer {
+   requests: string[] = [];
+   server!: Server;
+   url = "";
++  private gates = new Map<string, Promise<void>>();
++
++  /** Keeps the requests for a version unanswered until the returned function is called. */
++  hold(version: string): () => void {
++    let release!: () => void;
++    this.gates.set(version, new Promise<void>(resolve => (release = resolve)));
++    return () => {
++      this.gates.delete(version);
++      release();
++    };
++  }
+ 
+   /** Publishes a UI build as the release would, with the .sha256 file. */
+   publish(version: string, archive: Buffer, hash = sha256(archive)) {
+@@ -87,10 +98,11 @@ class ReleaseServer {
+   }
+ 
+   async start() {
+-    this.server = createHttpServer((req, res) => {
++    this.server = createHttpServer(async (req, res) => {
+       const url = req.url!;
+       this.requests.push(url);
+       res.on("error", () => {});
++      await this.gates.get(url.split("/release/")[1]?.split("/")[0] ?? "");
+       // GitHub answers a release download with a redirect to its storage
+       if (url.startsWith("/release/") && url.endsWith(".tar.gz") && this.files.has(url)) {
+         res.writeHead(302, { location: `/storage${url}` }).end();
+@@ -160,6 +172,9 @@ function rawStatus(url: string, rawPath: string): Promise<number> {
+ 
+ const downloaded = () => readdirSync(path.join(downloadDir, "v")).sort();
+ 
++// Both suites with releases write their tarballs here
++afterAll(() => rmSync(work, { recursive: true, force: true }));
++
+ describe("the API without UI builds", () => {
+   it("answers page loads as before", async () => {
+     const root = await api("/", { headers: html });
+@@ -230,7 +245,6 @@ describe("a self-hosted cloud", () => {
+   afterAll(async () => {
+     if (cloud) await stop(cloud);
+     releases.server?.close();
+-    rmSync(work, { recursive: true, force: true });
+   });
+ 
+   describe("without R2 and Cloudflare", () => {
+@@ -451,3 +465,186 @@ describe("a self-hosted cloud", () => {
+     });
+   });
+ });
++
++describe("the page load target", () => {
++  const releases = new ReleaseServer();
++  const version = "0.5.13-dev202601020000";
++  let root: string; // the previous suite removes its own folder
++  let count = 0;
++  let cloud: SelfHosted | undefined;
++  let release: (() => void) | undefined;
++
++  /** A server with its own download folder; `onDisk` are the versions already in it. */
++  async function start(defaultVersion: string | undefined, onDisk: string[] = []) {
++    const dir = path.join(root, `${count++}`);
++    for (const v of onDisk) writeBuild(path.join(dir, "v", v), v);
++    const started = await startApi({
++      ...settings(),
++      UI_DOWNLOAD_DIR: dir,
++      UI_DOWNLOAD_URL: releases.url,
++      UI_DEFAULT_VERSION: defaultVersion,
++    });
++    cloud = {
++      ...started,
++      fetch: (p: string, init?: RequestInit) =>
++        fetch(`${started.url}${p}`, { redirect: "manual", ...init }),
++    };
++    return cloud;
++  }
++
++  const page = (p: string) => cloud!.fetch(p, { headers: html });
++  const location = async (p: string) => (await page(p)).headers.get("location");
++
++  /** The status and Location of a page load with the path sent exactly as written. */
++  const raw = (rawPath: string) =>
++    new Promise<[number, string | undefined]>((resolve, reject) => {
++      request(cloud!.url, { path: rawPath, headers: html }, res => {
++        res.resume();
++        resolve([res.statusCode!, res.headers.location]);
++      })
++        .on("error", reject)
++        .end();
++    });
++
++  beforeAll(async () => {
++    root = mkdtempSync(path.join(tmpdir(), "cloud-api-e2e-ui-default-"));
++    for (const v of [version, "0.5.5"]) releases.publish(v, tarball(v));
++    await releases.start();
++  });
++
++  afterEach(async () => {
++    release?.();
++    release = undefined;
++    if (cloud) await stop(cloud);
++    cloud = undefined;
++  });
++
++  afterAll(() => {
++    releases.server?.close();
++    rmSync(root, { recursive: true, force: true });
++  });
++
++  it("is the newest prerelease when there is no stable version", async () => {
++    await start(undefined, ["0.5.13-dev202601010000", "0.5.12-dev202601030000"]);
++    expect(await location("/signup?deviceId=x&returnTo=y")).toBe(
++      "/v/0.5.13-dev202601010000/signup?deviceId=x&returnTo=y",
++    );
++  });
++
++  it("answers other requests while the default downloads, and a page load with 503", async () => {
++    const before = releases.archiveRequests(version);
++    release = releases.hold(version);
++    await start(version);
++
++    // Waits for the same download as the one that started with the server
++    const versioned = page(`/v/${version}/`);
++    const started = Date.now();
++    let answered = false;
++    const waiting = page("/signup?deviceId=x").finally(() => (answered = true));
++    expect((await cloud!.fetch("/healthz")).status).toBe(200);
++    expect((await cloud!.fetch("/v/not-a-version/", { method: "HEAD" })).status).toBe(
++      404,
++    );
++    expect(answered).toBe(false);
++
++    const unavailable = await waiting;
++    expect(unavailable.status).toBe(503);
++    expect(unavailable.headers.get("retry-after")).toBe("10");
++    expect(Date.now() - started).toBeGreaterThan(9000);
++    expect((await cloud!.fetch("/v/0.5.5/", { method: "HEAD" })).status).toBe(200);
++
++    release();
++    expect((await versioned).status).toBe(200);
++    expect(await location("/signup?deviceId=x")).toBe(`/v/${version}/signup?deviceId=x`);
++    expect(releases.archiveRequests(version)).toBe(before + 1);
++  });
++
++  it("holds a page load until the default arrives", async () => {
++    release = releases.hold(version);
++    await start(version);
++    let answered = false;
++    const waiting = location("/login").finally(() => (answered = true));
++    await new Promise(resolve => setTimeout(resolve, 500));
++    expect(answered).toBe(false);
++    release();
++    expect(await waiting).toBe(`/v/${version}/login`);
++  });
++
++  it("goes to a stable version while the default downloads, then to the default", async () => {
++    release = releases.hold(version);
++    await start(version, ["0.5.14"]);
++    expect(await location("/login")).toBe("/v/0.5.14/login");
++    release();
++    await vi.waitFor(async () =>
++      expect(await location("/login")).toBe(`/v/${version}/login`),
++    );
++    for (const p of ["/", "/devices", "/signup?deviceId=x"]) {
++      expect(await location(p)).toBe(`/v/${version}${p}`);
++    }
++    expect((await cloud!.fetch("/devices")).status).toBe(401);
++    expect((await cloud!.fetch("/v/0.0.1/", { method: "HEAD" })).status).toBe(404);
++  });
++
++  it("falls back when the default cannot be downloaded, and does not try again at once", async () => {
++    await start("0.0.0", ["0.5.14"]);
++    expect(await location("/login")).toBe("/v/0.5.14/login");
++    await vi.waitFor(() => expect(cloud!.output()).toContain("No UI for"));
++    const requests = releases.requests.length;
++    expect(await location("/login")).toBe("/v/0.5.14/login");
++    expect((await cloud!.fetch("/v/0.0.0/", { method: "HEAD" })).status).toBe(404);
++    expect(releases.requests.length).toBe(requests);
++    const warnings = cloud!.output().match(/No UI for UI_DEFAULT_VERSION 0\.0\.0/g);
++    expect(warnings).toHaveLength(1);
++  });
++
++  it("changes nothing for a failed default when there is no other version", async () => {
++    await start("0.0.0");
++    expect((await page("/devices")).status).toBe(401);
++    expect(await (await page("/")).text()).toBe("OK");
++  });
++
++  it("leaves the API's own paths to the API, in any case of letters", async () => {
++    await start(undefined, ["0.5.14"]);
++    for (const p of ["/healthz", "/HEALTHZ", "/Healthz", "/OIDC/config"]) {
++      const response = await page(p);
++      expect([p, response.status]).toEqual([p, 200]);
++    }
++  });
++
++  it("redirects only a plain path, and only once", async () => {
++    await start(undefined, ["0.5.14"]);
++    for (const p of [
++      "//evil.example.com",
++      "/a//b",
++      "/\\evil.example.com",
++      "/a%2Fb",
++      "/a%5cb",
++      "/..",
++      "/a/../../b",
++      "/%2e%2E/b",
++      "/a/.",
++    ]) {
++      for (const sent of [p, `/v/0.0.1${p}`]) {
++        const [status, target] = await raw(sent);
++        expect([sent, status, target]).toEqual([sent, expect.any(Number), undefined]);
++        expect(status).not.toBe(302);
++      }
++    }
++
++    const query = "?returnTo=http%3A%2F%2F192.0.2.1%2F..%2F&x=//\\";
++    const [status, target] = await raw(`/v/0.0.1/signup${query}`);
++    expect(status).toBe(302);
++    expect(target).toMatch(
++      /^\/v\/0\.5\.14\/signup\?returnTo=http%3A%2F%2F192\.0\.2\.1%2F\.\.%2F&x=\/\//,
++    );
++    expect((await raw(target!))[0]).toBe(200);
++  });
++
++  it("ignores a value that is not a version", async () => {
++    const requests = releases.requests.length;
++    await start("../..//evil.example.com", ["0.5.13"]);
++    expect(await location("/login")).toBe("/v/0.5.13/login");
++    expect(cloud!.output()).toContain("Ignoring UI_DEFAULT_VERSION");
++    expect(releases.requests.length).toBe(requests);
++  });
++});
+diff --git a/src/ui.ts b/src/ui.ts
+index f33d204..c7d20d9 100644
+--- a/src/ui.ts
++++ b/src/ui.ts
+@@ -16,6 +16,10 @@ import semver from "semver";
+  *   UI_DIR           builds that come with the image, in <UI_DIR>/v/<version>/; read only
+  *   UI_DOWNLOAD_DIR  where a version that is not on disk is downloaded to
+  *   UI_DOWNLOAD_URL  where it is downloaded from, the kvm GitHub releases by default
++ *   UI_DEFAULT_VERSION  the version that a page load outside /v/ goes to, fetched at start
++ *
++ * Without UI_DEFAULT_VERSION, such a page load goes to the newest stable version
++ * on disk, or to the newest prerelease when there is no stable one.
+  *
+  * The hosted cloud sets none of them and serves no UI.
+  */
+@@ -24,8 +28,11 @@ const MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024;
+ const MAX_UNPACKED_BYTES = 256 * 1024 * 1024;
+ const MAX_PARALLEL_DOWNLOADS = 2;
+ const RETRY_FAILED_DOWNLOAD_MS = 10 * 60 * 1000;
+-// Paths that a browser opens, but that belong to the API only
+-const API_ONLY = /^\/(oidc|healthz|releases)(\/|$)/;
++// How long a page load waits for UI_DEFAULT_VERSION when there is no other version
++const DEFAULT_WAIT_MS = 10 * 1000;
++// Paths that a browser opens, but that belong to the API only; in any case of
++// letters, as the API's routes match
++const API_ONLY = /^\/(oidc|healthz|releases)(\/|$)/i;
+ 
+ const gunzip = promisify(gunzipCallback);
+ 
+@@ -34,9 +41,42 @@ function isUiVersion(version: string): boolean {
+   return version.length <= 64 && semver.valid(version) === version;
+ }
+ 
+-/** The highest version without a prerelease tag, or undefined. */
++/** The highest stable version, else the highest prerelease; undefined if there is none. */
+ function newest(versions: Iterable<string>): string | undefined {
+-  return semver.rsort([...versions].filter(v => !semver.prerelease(v)))[0];
++  const sorted = semver.rsort([...versions]);
++  return sorted.find(v => !semver.prerelease(v)) ?? sorted[0];
++}
++
++/**
++ * The part of a request's path that a redirect to a version carries over, without
++ * any /v/<version> before it. Undefined unless it is plain, so that it means the
++ * same to every reader: no backslash, no empty or dot segment, no encoded slash
++ * or backslash.
++ */
++function carriedPath(url: string): string | undefined {
++  const rest = url.split("?", 1)[0].replace(/^\/v\/[^/]*/, "") || "/";
++  const plain =
++    rest.startsWith("/") &&
++    !/\\|\/\/|%2f|%5c/i.test(rest) &&
++    !rest.split("/").some(segment => /^(\.|%2e){1,2}$/i.test(segment));
++  return plain ? rest : undefined;
++}
++
++/**
++ * Redirects a request to its carried path under /v/<version>/, with its query as
++ * it is. False, with no answer sent, if there is no plain path to carry or the
++ * result would leave that folder.
++ */
++function redirectToVersion(req: Request, res: Response, version: string): boolean {
++  const rest = carriedPath(req.url);
++  if (rest === undefined) return false;
++  const target = `/v/${version}${rest}`;
++  if (!new URL(target, "http://localhost").pathname.startsWith(`/v/${version}/`)) {
++    return false;
++  }
++  const query = req.url.indexOf("?");
++  res.redirect(302, query < 0 ? target : target + req.url.slice(query));
++  return true;
+ }
+ 
+ /**
+@@ -139,12 +179,25 @@ export function cloudUi(): RequestHandler | undefined {
+     env.UI_DOWNLOAD_URL || "https://github.com/jetkvm/kvm/releases/download"
+   ).replace(/\/+$/, "");
+ 
++  let defaultVersion = env.UI_DEFAULT_VERSION || undefined;
++  if (defaultVersion && !isUiVersion(defaultVersion)) {
++    console.warn(
++      `[ui] Ignoring UI_DEFAULT_VERSION: ${JSON.stringify(defaultVersion)} is not a version such as 0.5.13`,
++    );
++    defaultVersion = undefined;
++  }
++
+   const versions = new Map<string, string>(); // version → its folder
+   if (env.UI_DIR) scan(env.UI_DIR, versions, false);
+   if (downloadDir) {
+     mkdirSync(path.join(downloadDir, "v"), { recursive: true });
+     scan(downloadDir, versions, true);
+   }
++  if (defaultVersion && !downloadDir && !versions.has(defaultVersion)) {
++    console.warn(
++      `[ui] No UI for UI_DEFAULT_VERSION ${defaultVersion}: it is not in UI_DIR, and UI_DOWNLOAD_DIR is not set`,
++    );
++  }
+   if (versions.size === 0 && !downloadDir) return undefined;
+   let latest = newest(versions.keys());
+   console.log(
+@@ -153,6 +206,8 @@ export function cloudUi(): RequestHandler | undefined {
+ 
+   const downloads = new Map<string, Promise<void>>();
+   const failed = new LRUCache<string, true>({ max: 1000, ttl: RETRY_FAILED_DOWNLOAD_MS });
++  // Kept apart from `failed`, which requests for other versions can fill up
++  let retryDefaultAt = 0;
+ 
+   async function download(version: string, dir: string) {
+     const name = `jetkvm-cloud-ui-${version}.tar.gz`;
+@@ -182,11 +237,14 @@ export function cloudUi(): RequestHandler | undefined {
+   async function folder(version: string): Promise<string | undefined> {
+     if (!isUiVersion(version)) return undefined;
+     const known = versions.get(version);
+-    if (known || !downloadDir || failed.has(version)) return known;
++    const isDefault = version === defaultVersion;
++    const coolingDown = isDefault ? Date.now() < retryDefaultAt : failed.has(version);
++    if (known || !downloadDir || coolingDown) return known;
+ 
+     let pending = downloads.get(version);
+     if (!pending) {
+-      if (downloads.size >= MAX_PARALLEL_DOWNLOADS) return undefined;
++      // The default is not held back by the downloads that requests ask for
++      if (!isDefault && downloads.size >= MAX_PARALLEL_DOWNLOADS) return undefined;
+       pending = download(version, downloadDir)
+         .then(() => {
+           versions.set(version, path.join(downloadDir, "v", version));
+@@ -194,12 +252,14 @@ export function cloudUi(): RequestHandler | undefined {
+           console.log(`[ui] Downloaded the UI of ${version}`);
+         })
+         .catch(error => {
+-          failed.set(version, true);
++          if (isDefault) retryDefaultAt = Date.now() + RETRY_FAILED_DOWNLOAD_MS;
++          else failed.set(version, true);
+           // fetch puts the network error, such as ENOTFOUND, in the cause
+           const cause = error.cause
+             ? ` (${error.cause.code ?? error.cause.message})`
+             : "";
+-          console.warn(`[ui] No UI for ${version}: ${error.message}${cause}`);
++          const setting = isDefault ? "UI_DEFAULT_VERSION " : "";
++          console.warn(`[ui] No UI for ${setting}${version}: ${error.message}${cause}`);
+         })
+         .finally(() => downloads.delete(version));
+       downloads.set(version, pending);
+@@ -208,16 +268,48 @@ export function cloudUi(): RequestHandler | undefined {
+     return versions.get(version);
+   }
+ 
++  /**
++   * Answers a page load with a redirect to a version that is on disk. A default
++   * that is not on disk is downloaded, again after a failure. It is waited for
++   * only when there is no other version, and not for long: the answer is then
++   * 503 and the download carries on. False, with no answer sent, if there is no
++   * version to go to or the path is not plain.
++   */
++  async function openUi(req: Request, res: Response): Promise<boolean> {
++    if (carriedPath(req.url) === undefined) return false;
++    if (defaultVersion && !versions.has(defaultVersion)) {
++      const loading = folder(defaultVersion);
++      if (!latest) {
++        let timer: NodeJS.Timeout | undefined;
++        const timeout = new Promise(resolve => {
++          timer = setTimeout(resolve, DEFAULT_WAIT_MS);
++        });
++        await Promise.race([loading, timeout]);
++        clearTimeout(timer);
++        if (downloads.has(defaultVersion) && !latest) {
++          res.set({ "Retry-After": "10", "Cache-Control": "no-store" });
++          res.status(503).type("text").send("The web UI is downloading. Try again soon.");
++          return true;
++        }
++      }
++    }
++    const version =
++      defaultVersion && versions.has(defaultVersion) ? defaultVersion : latest;
++    return version !== undefined && redirectToVersion(req, res, version);
++  }
++
++  // In the background: the server does not wait for it to start
++  if (defaultVersion) void folder(defaultVersion);
++
+   return async (req: Request, res: Response, next: NextFunction) => {
+     if (req.method !== "GET" && req.method !== "HEAD") return next();
+     const navigation = (req.headers.accept ?? "").includes("text/html");
+-    const query = req.url.slice(req.path.length);
+ 
+     const versioned = /^\/v\/([^/]*)(\/.*)?$/.exec(req.path);
+     if (!versioned) {
+       // The UI and the API share /, /devices and /devices/:id: a page load gets the UI
+-      if (req.method === "GET" && navigation && latest && !API_ONLY.test(req.path)) {
+-        return res.redirect(302, `/v/${latest}${req.url}`);
++      if (req.method === "GET" && navigation && !API_ONLY.test(req.path)) {
++        if (await openUi(req, res)) return;
+       }
+       return next();
+     }
+@@ -227,12 +319,17 @@ export function cloudUi(): RequestHandler | undefined {
+     if (!dir) {
+       // The UI sends HEAD /v/<version>/ to ask if a version is published: it must get 404.
+       // A page load goes to a version that is on disk, so it is not redirected again.
+-      if (req.method === "GET" && navigation && latest) {
+-        return res.redirect(302, `/v/${latest}${rest ?? "/"}${query}`);
++      if (req.method === "GET" && navigation) {
++        if (await openUi(req, res)) return;
++        // Not a plain path: no redirect
++        if (carriedPath(req.url) === undefined) return next();
+       }
+       return res.sendStatus(404);
+     }
+-    if (rest === undefined) return res.redirect(302, `/v/${version}/${query}`);
++    if (rest === undefined) {
++      if (!redirectToVersion(req, res, version)) next();
++      return;
++    }
+ 
+     // Helmet's Content-Security-Policy blocks the UI's inline script. The hosted cloud sends none.
+     res.removeHeader("Content-Security-Policy");
+-- 
+2.53.0
+

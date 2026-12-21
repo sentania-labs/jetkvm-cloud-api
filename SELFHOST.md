@@ -1,23 +1,28 @@
 # Selfhost build of the JetKVM cloud
 
 This fork builds a container image of [jetkvm/cloud-api](https://github.com/jetkvm/cloud-api)
-`dev` plus the upstream pull requests that are still open. It holds no code of
-its own: only the build, in `.github/selfhost/` and
-`.github/workflows/selfhost-image.yml`.
+`dev` plus the upstream pull requests that are still open, plus the fork's own
+patches. Its only code of its own is in `.github/selfhost/patches/`; the rest is
+the build, in `.github/selfhost/` and `.github/workflows/selfhost-image.yml`.
 
 - `.github/selfhost/prs.txt` names the PRs merged on top of `dev`, in order.
+- `.github/selfhost/patches/` holds `git format-patch` files, named
+  `0001-what-it-does.patch`, applied with `git am` after the PRs, in file name
+  order. Anything else in that folder fails the run.
 - The workflow runs daily and on demand. The `build` job merges and builds the
   image the Dockerfile defines (linux/amd64) with read-only permissions and no
   registry login, and hands over a tarball. The `publish` job, which never runs
   the merged code, runs only on this fork's `selfhost` branch. It checks that the
-  PR heads have not moved, then pushes `ghcr.io/sentania-labs/jetkvm-cloud` with
+  PR heads and `selfhost` itself have not moved, then pushes
+  `ghcr.io/sentania-labs/jetkvm-cloud` with
   the tags `dev-<dev sha>-<date>-<inputs hash>`, `latest` and, last,
   `inputs-<inputs hash>` (the SHA-256 of the inputs). The job summary prints the
-  digest; pin that.
-- A conflict, a PR that is gone, closed or already in dev, or a failed build
-  fails the run and publishes nothing. If `inputs-<hash>` exists and `latest`
-  is on it, nothing is published; if `latest` has moved elsewhere since, it is
-  moved back.
+  digest; pin that. The inputs are the `dev` commit, each PR head and the
+  SHA-256 of each patch, and the job summary lists them.
+- A conflict, a PR that is gone, closed or already in dev, a patch that does
+  not apply, or a failed build fails the run and publishes nothing. If
+  `inputs-<hash>` exists and `latest` is on it, nothing is published; if
+  `latest` has moved elsewhere since, it is moved back.
 - A pull request to this fork builds without publishing.
 
 ## Things to know
@@ -39,9 +44,34 @@ publishes the UI of each firmware version; point the server at it with
 and give `UI_DOWNLOAD_DIR` a volume (`compose.yaml` from PR 109 does the
 latter).
 
+## The fork's patches
+
+`0001-feat-ui-add-UI_DEFAULT_VERSION-and-fall-back-to-a-pr.patch` changes PR
+109's UI server, so it applies only after 108 and 109. A browser address
+without `/v/<version>/`, such as the `/signup` a device opens to be adopted,
+goes to a UI version. PR 109 picks only a stable one and answers 404 when there
+is none, and the kvm fork publishes only prereleases. With the patch:
+
+- `UI_DEFAULT_VERSION` (for example `0.5.13-dev202601020000`, the version of
+  the firmware you run) is downloaded at start and used for those addresses,
+  also when a newer stable version is on disk. Change it when you update the
+  firmware.
+- Without it, the newest stable version on disk is used, else the newest
+  prerelease. A new server with an empty `UI_DOWNLOAD_DIR` has neither until a
+  `/v/<version>/` address is opened, so set it.
+
+To check a patch against a new `dev` or new PR heads, run
+`bash .github/selfhost/merge-prs.sh /tmp/inputs.txt` in a clean throwaway clone
+of the fork: it leaves the merged and patched tree checked out. To change the
+patch, fix it there and write it again with `git format-patch -1`.
+
+To drop it (upstream does the same, or you no longer want it): delete the file.
+Upstream then ignores `UI_DEFAULT_VERSION`.
+
 ## Retiring it
 
 When upstream merges a PR, the run fails and says so: delete its line from
-`prs.txt`. When `prs.txt` is empty, use the upstream image
-`ghcr.io/jetkvm/cloud-api` and delete this folder, the workflow and this file.
-Keep this fork's `selfhost` branch equal to upstream `dev` plus these files.
+`prs.txt`, and check that the patches still apply. When `prs.txt` is empty and
+no patch is needed, use the upstream image `ghcr.io/jetkvm/cloud-api` and delete
+`.github/selfhost/`, the workflow and this file. Keep this fork's `selfhost`
+branch equal to upstream `dev` plus these files.
