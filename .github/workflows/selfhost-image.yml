@@ -105,12 +105,18 @@ jobs:
           name: image
           path: handover
 
-      # A PR may have changed, closed or merged since the build took its inputs
+      # A PR may have changed, closed or merged since the build took its inputs,
+      # and selfhost, with the patches and the PR list, may have moved on
       - name: Check that the inputs still hold
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           [ "$(sha256sum handover/inputs.txt | cut -d' ' -f1)" = "$HASH" ]
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/selfhost" --jq .object.sha)
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "::error::this run built selfhost at $GITHUB_SHA, which is now at $tip: run again"
+            exit 1
+          fi
           while read -r name sha; do
             [[ $name =~ ^pr([1-9][0-9]*)$ ]] || continue
             info=$(gh api "repos/jetkvm/cloud-api/pulls/${BASH_REMATCH[1]}")

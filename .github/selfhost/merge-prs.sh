@@ -40,6 +40,11 @@ if [ -e "$patch_dir" ] || [ -L "$patch_dir" ]; then
     echo "::error::$patch_dir is not a folder"
     exit 1
   }
+  # An unreadable folder would otherwise look empty
+  [ -r "$patch_dir" ] && [ -x "$patch_dir" ] || {
+    echo "::error::$patch_dir cannot be read"
+    exit 1
+  }
   shopt -s nullglob dotglob
   export LC_ALL=C # the order of the glob
   for file in "$patch_dir"/*; do

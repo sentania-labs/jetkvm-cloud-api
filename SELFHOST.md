@@ -13,7 +13,8 @@ the build, in `.github/selfhost/` and `.github/workflows/selfhost-image.yml`.
   image the Dockerfile defines (linux/amd64) with read-only permissions and no
   registry login, and hands over a tarball. The `publish` job, which never runs
   the merged code, runs only on this fork's `selfhost` branch. It checks that the
-  PR heads have not moved, then pushes `ghcr.io/sentania-labs/jetkvm-cloud` with
+  PR heads and `selfhost` itself have not moved, then pushes
+  `ghcr.io/sentania-labs/jetkvm-cloud` with
   the tags `dev-<dev sha>-<date>-<inputs hash>`, `latest` and, last,
   `inputs-<inputs hash>` (the SHA-256 of the inputs). The job summary prints the
   digest; pin that. The inputs are the `dev` commit, each PR head and the
