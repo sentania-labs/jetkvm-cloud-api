@@ -1,0 +1,169 @@
+name: Selfhost image
+
+# Upstream dev plus the open upstream PRs in .github/selfhost/prs.txt, built
+# into an image. See SELFHOST.md.
+#
+# Two jobs. "build" runs the merged upstream code with read-only permissions
+# and no registry credentials, and hands over an image tarball. "publish"
+# has package-write permission, never runs merged code, and runs only for the
+# schedule or a manual run on the selfhost branch.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/selfhost/**
+      - .github/workflows/selfhost-image.yml
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/sentania-labs/jetkvm-cloud
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.merge.outputs.tag }}
+      inputs_hash: ${{ steps.merge.outputs.inputs_hash }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # The workspace becomes upstream dev, so keep the script and list apart
+      - name: Merge upstream dev and the listed PRs
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp -r .github/selfhost "$RUNNER_TEMP/selfhost"
+          mkdir "$RUNNER_TEMP/handover"
+          bash "$RUNNER_TEMP/selfhost/merge-prs.sh" "$RUNNER_TEMP/handover/inputs.txt"
+          cat "$RUNNER_TEMP/handover/inputs.txt"
+          dev=$(awk '$1 == "dev" { print $2 }' "$RUNNER_TEMP/handover/inputs.txt")
+          hash=$(sha256sum "$RUNNER_TEMP/handover/inputs.txt" | cut -d' ' -f1)
+          {
+            echo "inputs_hash=$hash"
+            echo "tag=dev-${dev:0:7}-$(date -u +%Y%m%d)-${hash:0:12}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # No registry login here. The image goes to a tarball.
+      - name: Build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          push: false
+          outputs: type=docker,dest=${{ runner.temp }}/handover/image.tar
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.merge.outputs.tag }}
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:inputs-${{ steps.merge.outputs.inputs_hash }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name != 'pull_request'
+        with:
+          name: image
+          path: ${{ runner.temp }}/handover
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/selfhost'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    # Every run that publishes this image is in this one group
+    concurrency:
+      group: selfhost-image-publish
+      cancel-in-progress: false
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+      HASH: ${{ needs.build.outputs.inputs_hash }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: image
+          path: handover
+
+      # A PR may have changed, closed or merged since the build took its inputs
+      - name: Check that the inputs still hold
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$(sha256sum handover/inputs.txt | cut -d' ' -f1)" = "$HASH" ]
+          while read -r name sha; do
+            [[ $name =~ ^pr([1-9][0-9]*)$ ]] || continue
+            info=$(gh api "repos/jetkvm/cloud-api/pulls/${BASH_REMATCH[1]}")
+            now=$(jq -r 'if .merged or .state != "open" then "closed" else .head.sha end' <<< "$info")
+            if [ "$now" != "$sha" ]; then
+              echo "::error::PR ${BASH_REMATCH[1]} is no longer at $sha ($now): run again"
+              exit 1
+            fi
+          done < handover/inputs.txt
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Publish
+        run: |
+          # The digest of a tag; empty if the tag does not exist; fails on any other error
+          digest() {
+            local out
+            if out=$(docker buildx imagetools inspect "$IMAGE:$1" 2>&1); then
+              awk '$1 == "Digest:" { print $2; exit }' <<< "$out"
+            elif grep -qiE 'not found|manifest unknown|name unknown' <<< "$out"; then
+              echo ""
+            else
+              echo "Registry error for $1: $out" >&2
+              return 1
+            fi
+          }
+          summary() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+
+          have=$(digest "inputs-$HASH")
+          if [ -n "$have" ]; then
+            if [ "$(digest latest)" = "$have" ]; then
+              summary "These inputs are already published and latest is on them: nothing to do. Digest: \`$IMAGE@$have\`"
+              exit 0
+            fi
+            # Published before, and latest has moved on since: move it back
+            docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@$have"
+            digest=$have
+          else
+            docker load -i handover/image.tar
+            docker push "$IMAGE:$TAG"
+            docker push "$IMAGE:latest"
+            # Last: the tag that says these inputs are done. A run that stops
+            # before it publishes them again when it is run again.
+            docker push "$IMAGE:inputs-$HASH"
+            digest=$(digest "inputs-$HASH")
+          fi
+          [ "$(digest "$TAG")" = "$digest" ] || docker buildx imagetools create --tag "$IMAGE:$TAG" "$IMAGE@$digest"
+          [ "$(digest latest)" = "$digest" ]
+          {
+            echo "### Published"
+            echo
+            echo "Pin by digest: \`$IMAGE@$digest\`"
+            echo
+            echo "Tags: \`$TAG\`, \`latest\`, \`inputs-$HASH\`"
+            echo
+            echo '```'
+            cat handover/inputs.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
