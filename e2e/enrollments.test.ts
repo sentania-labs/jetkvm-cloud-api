@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { beforeEach, describe, expect, inject, it } from "vitest";
 import { api, db, sha256 } from "./helpers";
 
 beforeEach(async () => {
@@ -42,6 +43,45 @@ describe("device enrollment", () => {
     });
     expect(wrong.status).toBe(404);
   });
+
+  it("gives an enrollment the lifetime set in ENROLLMENT_TTL_SECONDS", async () => {
+    const seconds = inject("enrollmentTtlSeconds");
+
+    const created = await post("/devices/enrollments", {
+      deviceId: "e2e-enroll-4",
+      secretHash: sha256(Buffer.from("secret-4")),
+    });
+
+    const { expiresAt } = await created.json();
+    const expiresIn = new Date(expiresAt).getTime() - Date.now();
+    expect(expiresIn).toBeGreaterThan((seconds - 30) * 1000);
+    expect(expiresIn).toBeLessThanOrEqual(seconds * 1000 + 1000);
+  });
+
+  it.each(["59", "86401", "15m"])(
+    "does not start with ENROLLMENT_TTL_SECONDS=%s",
+    value => {
+      const run = spawnSync(process.execPath, ["dist/index.js"], {
+        env: {
+          PATH: process.env.PATH,
+          DOTENV_CONFIG_PATH: "/dev/null",
+          NODE_ENV: "production",
+          // Any free port, should it start after all
+          PORT: "0",
+          DATABASE_URL: inject("databaseUrl"),
+          COOKIE_SECRET: inject("cookieSecret"),
+          ENROLLMENT_TTL_SECONDS: value,
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+
+      expect(run.status).toBe(1);
+      expect(run.stderr).toContain(
+        `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 86400, got "${value}"`,
+      );
+    },
+  );
 
   it("answers 422 for a malformed request", async () => {
     const response = await post("/devices/enrollments", { deviceId: "e2e-enroll-2" });

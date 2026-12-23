@@ -19,9 +19,30 @@ import { clientAddress, rateLimit } from "./rate-limit";
  * the request.
  */
 
-const ENROLLMENT_TTL_MS = 15 * 60 * 1000;
-// Approved enrollments get this long for the device to collect its token
-const APPROVED_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_TTL_SECONDS = 15 * 60;
+const MIN_TTL_SECONDS = 60;
+const MAX_TTL_SECONDS = 24 * 60 * 60;
+
+/**
+ * How long a pending enrollment lives, and how long an approved or rejected
+ * one stays for the device to collect the answer, from ENROLLMENT_TTL_SECONDS.
+ * A value that is not a whole number of seconds in the accepted range throws,
+ * so the API does not start with a lifetime other than the one that was asked
+ * for.
+ */
+export const enrollmentTtlSeconds = (value = process.env.ENROLLMENT_TTL_SECONDS) => {
+  if (value === undefined || value === "") return DEFAULT_TTL_SECONDS;
+  const seconds = /^\d+$/.test(value) ? Number(value) : NaN;
+  if (!(seconds >= MIN_TTL_SECONDS && seconds <= MAX_TTL_SECONDS)) {
+    throw new Error(
+      `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from ${MIN_TTL_SECONDS} to ${MAX_TTL_SECONDS}, got "${value}"`,
+    );
+  }
+  return seconds;
+};
+
+// Read once, when the module loads, so a bad value stops the API at startup
+const ENROLLMENT_TTL_SECONDS = enrollmentTtlSeconds();
 const POLL_INTERVAL_SECONDS = 5;
 const MAX_ENROLLMENTS_PER_DEVICE = 3;
 
@@ -35,12 +56,24 @@ const MAX_SECRET_LENGTH = 256;
 const MAX_NAME_LENGTH = 100;
 // All rows, pending or decided, that have not expired
 const MAX_LIVE_ENROLLMENTS = 10_000;
+// Requests to create an enrollment, per client address and lifetime
+const MAX_CREATES_PER_LIFETIME = 100;
 
-export const createLimit = rateLimit({
+const createPerMinute = rateLimit({
   windowMs: 60_000,
   max: 10,
   key: req => clientAddress(req),
 });
+// With a long lifetime, the budget of a minute alone would let one address
+// fill MAX_LIVE_ENROLLMENTS, and every other device would be refused
+const createPerLifetime = rateLimit({
+  windowMs: ENROLLMENT_TTL_SECONDS * 1000,
+  max: MAX_CREATES_PER_LIFETIME,
+  key: req => clientAddress(req),
+});
+// A request the first budget refuses does not count toward the second
+export const createLimit: express.RequestHandler = (req, res, next) =>
+  createPerMinute(req, res, () => createPerLifetime(req, res, next));
 export const pollLimit = rateLimit({
   windowMs: 60_000,
   max: 60,
@@ -88,7 +121,7 @@ const isUniqueViolation = (e: unknown) =>
 // row: columns are UTC timestamps, and clock_timestamp() moves while a
 // statement waits on a lock, unlike now(), which is fixed at transaction start
 const DB_NOW = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC')`;
-const DB_EXPIRY = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC' + ${ENROLLMENT_TTL_MS / 1000} * interval '1 second')`;
+const DB_EXPIRY = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC' + ${ENROLLMENT_TTL_SECONDS} * interval '1 second')`;
 
 type Enrollment = {
   id: bigint;
@@ -306,8 +339,7 @@ export const Claim = async (req: express.Request, res: express.Response) => {
 
       await tx.$executeRaw`
         UPDATE "DeviceEnrollment"
-        SET "status" = 'approved',
-            "expiresAt" = (clock_timestamp() AT TIME ZONE 'UTC' + ${APPROVED_TTL_MS / 1000} * interval '1 second')
+        SET "status" = 'approved', "expiresAt" = ${DB_EXPIRY}
         WHERE "id" = ${enrollment.id}`;
 
       await tx.device.create({
@@ -344,8 +376,11 @@ export const Reject = async (req: express.Request, res: express.Response) => {
     ? await prisma.$transaction(async tx => {
         const enrollment = await lockLive(tx, Prisma.sql`"userCode" = ${code}`);
         if (enrollment?.status !== "pending") return false;
+        // As for a claim: the device has a lifetime from now to collect the answer
         await tx.$executeRaw`
-          UPDATE "DeviceEnrollment" SET "status" = 'rejected' WHERE "id" = ${enrollment.id}`;
+          UPDATE "DeviceEnrollment"
+          SET "status" = 'rejected', "expiresAt" = ${DB_EXPIRY}
+          WHERE "id" = ${enrollment.id}`;
         return true;
       })
     : false;

@@ -52,6 +52,7 @@ declare global {
       ALLOWED_IDENTITIES?: string;
       RELEASE_SYNC_TOKEN?: string;
       ENROLLMENT_PENDING_LIST?: string;
+      ENROLLMENT_TTL_SECONDS?: string;
     }
   }
 }
