@@ -1,0 +1,847 @@
+import { createHash } from "crypto";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Request, Response } from "express";
+import { Issuer } from "openid-client";
+
+import { testPrisma, unsignedJwt } from "./setup";
+
+// devices.ts reaches the connection map; the signaling module would start the server
+vi.mock("../src/webrtc-signaling", () => ({ activeConnections: new Map() }));
+
+// The session check is not under test: the caller is always the first user
+vi.mock("../src/auth", () => ({
+  verifySession: async () => ({ sub: "enrollments-test-google-id" }),
+}));
+
+const { Claim, Create, List, Poll, Reject, Settings } = await import(
+  "../src/enrollments"
+);
+const { Delete } = await import("../src/devices");
+
+const GOOGLE_ID = "enrollments-test-google-id";
+const OTHER_GOOGLE_ID = "enrollments-test-other-google-id";
+const DEVICE_ID = "enrollments-test-device";
+const SECRET = "enrollments-test-secret";
+const SECRET_HASH = createHash("sha256").update(SECRET).digest("hex");
+const CLIENT_ID = "enrollments-test-client-id";
+// Not Google: the answer must carry the issuer as discovered
+const ISSUER = "https://login.example.test/realm/";
+const CODE_PATTERN = /^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/;
+
+function bodyRequest(body: unknown): Request {
+  return { body } as unknown as Request;
+}
+
+function sessionRequest(body: unknown, sub = GOOGLE_ID): Request {
+  return {
+    body,
+    session: { id_token: unsignedJwt({ iss: ISSUER, sub }) },
+  } as unknown as Request;
+}
+
+function mockResponse(): Response & { _json: any; _status: number } {
+  const res = {
+    _json: null,
+    _status: 200,
+    status: vi.fn(function (this: any, code: number) {
+      this._status = code;
+      return this;
+    }),
+    json: vi.fn(function (this: any, data: any) {
+      this._json = data;
+      return this;
+    }),
+    send: vi.fn(function (this: any) {
+      return this;
+    }),
+  };
+  return res as unknown as Response & { _json: any; _status: number };
+}
+
+async function call(
+  handler: (req: Request, res: Response) => Promise<unknown>,
+  req: Request,
+) {
+  const res = mockResponse();
+  await handler(req, res);
+  return res;
+}
+
+const create = (body: Record<string, unknown> = {}) =>
+  call(Create, bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH, ...body }));
+const poll = (body: Record<string, unknown> = {}) =>
+  call(Poll, bodyRequest({ deviceId: DEVICE_ID, secret: SECRET, ...body }));
+const claim = (body: unknown, sub?: string) => call(Claim, sessionRequest(body, sub));
+
+async function enrol(): Promise<string> {
+  return (await create())._json.userCode;
+}
+
+/**
+ * Holds the row lock of a device's enrollments for `ms` while `action` runs, so
+ * what it does has to wait for the lock, as when the database is busy.
+ */
+async function whileRowIsLocked<T>(deviceId: string, ms: number, action: () => Promise<T>) {
+  let locked!: () => void;
+  const ready = new Promise<void>(resolve => (locked = resolve));
+  const holder = testPrisma.$transaction(
+    async tx => {
+      await tx.$queryRaw`SELECT 1 FROM "DeviceEnrollment" WHERE "deviceId" = ${deviceId} FOR UPDATE`;
+      locked();
+      await new Promise(resolve => setTimeout(resolve, ms));
+    },
+    { timeout: ms + 5000 },
+  );
+  await ready;
+  const result = action();
+  await holder;
+  return result;
+}
+
+/** Holds the advisory lock that serializes requests for one device. */
+async function holdingDeviceLock<T>(deviceId: string, ms: number, action: () => Promise<T>) {
+  let locked!: () => void;
+  const ready = new Promise<void>(resolve => (locked = resolve));
+  const holder = testPrisma.$transaction(
+    async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${deviceId}, 0))`;
+      locked();
+      await new Promise(resolve => setTimeout(resolve, ms));
+    },
+    { timeout: ms + 5000 },
+  );
+  await ready;
+  const result = action();
+  await holder;
+  return result;
+}
+
+const rejection = (promise: Promise<unknown>, status: number) =>
+  expect(promise).rejects.toMatchObject({ status });
+
+describe("device enrollment", () => {
+  beforeEach(async () => {
+    vi.stubEnv("OIDC_ISSUER", "https://login.example.test/realm");
+    vi.stubEnv("OIDC_CLIENT_ID", CLIENT_ID);
+    vi.stubEnv("OIDC_CLIENT_SECRET", "enrollments-test-client-secret");
+    vi.spyOn(Issuer, "discover").mockResolvedValue(
+      new Issuer({ issuer: ISSUER, jwks_uri: "https://login.example.test/jwks" }),
+    );
+    await testPrisma.user.create({ data: { googleId: GOOGLE_ID } });
+    await testPrisma.user.create({ data: { googleId: OTHER_GOOGLE_ID } });
+  });
+
+  afterEach(async () => {
+    await testPrisma.deviceEnrollment.deleteMany({
+      where: { deviceId: { startsWith: "enrollments-test-" } },
+    });
+    await testPrisma.device.deleteMany({
+      where: { id: { startsWith: "enrollments-test-" } },
+    });
+    await testPrisma.user.deleteMany({
+      where: { googleId: { startsWith: "enrollments-test-" } },
+    });
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  describe("POST /devices/enrollments", () => {
+    it("answers 201 with a user code, an expiry in 15 minutes and the poll interval", async () => {
+      const res = await create();
+
+      expect(res._status).toBe(201);
+      expect(res._json.userCode).toMatch(CODE_PATTERN);
+      expect(res._json.interval).toBe(5);
+      const expiresIn = new Date(res._json.expiresAt).getTime() - Date.now();
+      expect(expiresIn).toBeGreaterThan(14 * 60_000);
+      expect(expiresIn).toBeLessThanOrEqual(15 * 60_000);
+    });
+
+    it("stores the hash of the secret and never the secret", async () => {
+      await create();
+
+      const rows = await testPrisma.deviceEnrollment.findMany({
+        where: { deviceId: DEVICE_ID },
+      });
+      expect(rows).toHaveLength(1);
+      expect(rows[0].secretHash).toBe(SECRET_HASH);
+      expect(Object.values(rows[0]).map(String)).not.toContain(SECRET);
+    });
+
+    it("answers 409 when the device already exists", async () => {
+      const user = await testPrisma.user.findUniqueOrThrow({
+        where: { googleId: GOOGLE_ID },
+      });
+      await testPrisma.device.create({ data: { id: DEVICE_ID, userId: user.id } });
+
+      await rejection(create(), 409);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+    });
+
+    it.each([
+      ["no body", undefined],
+      ["no deviceId", { secretHash: SECRET_HASH }],
+      ["an empty deviceId", { deviceId: "", secretHash: SECRET_HASH }],
+      ["a deviceId that is not a string", { deviceId: 7, secretHash: SECRET_HASH }],
+      ["a very long deviceId", { deviceId: "d".repeat(129), secretHash: SECRET_HASH }],
+      ["no secretHash", { deviceId: DEVICE_ID }],
+      ["a short secretHash", { deviceId: DEVICE_ID, secretHash: SECRET_HASH.slice(1) }],
+      [
+        "an uppercase secretHash",
+        { deviceId: DEVICE_ID, secretHash: SECRET_HASH.toUpperCase() },
+      ],
+      [
+        "a secretHash that is not hex",
+        { deviceId: DEVICE_ID, secretHash: "z".repeat(64) },
+      ],
+    ])("answers 422 for %s", async (_label, body) => {
+      await rejection(call(Create, bodyRequest(body)), 422);
+    });
+
+    it("returns the pending enrollment for the same device and secret hash", async () => {
+      const first = await enrol();
+      const second = await enrol();
+
+      expect(second).toBe(first);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(1);
+    });
+
+    it("leaves a pending enrollment made with another secret hash as it was", async () => {
+      const code = await enrol();
+      const before = await testPrisma.deviceEnrollment.findFirstOrThrow({
+        where: { deviceId: DEVICE_ID },
+      });
+
+      const other = await create({ secretHash: "a".repeat(64) });
+
+      expect(other._json.userCode).not.toBe(code);
+      const after = await testPrisma.deviceEnrollment.findUniqueOrThrow({
+        where: { id: before.id },
+      });
+      expect(after).toEqual(before);
+      expect((await poll())._json).toEqual({ status: "pending" });
+    });
+
+    it("allows 3 pending enrollments per device and refuses the 4th", async () => {
+      for (const hash of ["a", "b", "c"]) await create({ secretHash: hash.repeat(64) });
+
+      await rejection(create({ secretHash: "d".repeat(64) }), 429);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(3);
+      // The device may still ask again with a secret hash it already used
+      expect((await create({ secretHash: "a".repeat(64) }))._status).toBe(201);
+    });
+
+    it("stays within the cap when requests arrive at once", async () => {
+      const results = await Promise.allSettled(
+        ["a", "b", "c", "d", "e", "f"].map(hash =>
+          create({ secretHash: hash.repeat(64) }),
+        ),
+      );
+
+      expect(results.filter(r => r.status === "fulfilled")).toHaveLength(3);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(3);
+    });
+
+    it("counts only pending enrollments toward the cap", async () => {
+      const first = await enrol();
+      const second = (await create({ secretHash: "a".repeat(64) }))._json.userCode;
+      await call(Reject, sessionRequest({ userCode: first }));
+      await call(Reject, sessionRequest({ userCode: second }));
+      await create({ secretHash: "b".repeat(64) });
+
+      expect((await create({ secretHash: "c".repeat(64) }))._status).toBe(201);
+      await create({ secretHash: "d".repeat(64) });
+      await rejection(create({ secretHash: "e".repeat(64) }), 429);
+    });
+
+    it("does not return an enrollment that expired while the request waited for the device lock", async () => {
+      await enrol();
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() + 1000) },
+      });
+
+      const res = await holdingDeviceLock(DEVICE_ID, 1500, () => create());
+
+      expect(res._status).toBe(201);
+      expect(new Date(res._json.expiresAt).getTime()).toBeGreaterThan(Date.now());
+    });
+
+    it("answers 429 when 10000 enrollments are live", async () => {
+      const alphabet = "BCDFGHJKLMNPQRSTVWXZ";
+      const codeFor = (n: number) =>
+        Array.from({ length: 8 }, (_, i) => alphabet[Math.floor(n / 20 ** i) % 20]).join("");
+      await testPrisma.deviceEnrollment.createMany({
+        data: Array.from({ length: 10_000 }, (_, n) => ({
+          deviceId: `enrollments-test-flood-${n}`,
+          secretHash: SECRET_HASH,
+          userCode: codeFor(n),
+          expiresAt: new Date(Date.now() + 60_000),
+        })),
+      });
+
+      await rejection(create(), 429);
+      // What is already pending is still answered
+      const live = await testPrisma.deviceEnrollment.findFirstOrThrow({
+        where: { deviceId: "enrollments-test-flood-0" },
+      });
+      expect(
+        (await create({ deviceId: live.deviceId }))._json.userCode.replace("-", ""),
+      ).toBe(live.userCode);
+    });
+
+    it("deletes expired enrollments, so they do not count toward the cap", async () => {
+      for (const hash of ["a", "b", "c"]) {
+        await testPrisma.deviceEnrollment.create({
+          data: {
+            deviceId: DEVICE_ID,
+            secretHash: hash.repeat(64),
+            userCode: `BCDFGHJ${hash === "a" ? "K" : hash === "b" ? "L" : "M"}`,
+            expiresAt: new Date(Date.now() - 1000),
+          },
+        });
+      }
+
+      expect((await create())._status).toBe(201);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(1);
+    });
+  });
+
+  describe("POST /devices/enrollments/poll", () => {
+    it("answers pending until the code is claimed", async () => {
+      await enrol();
+      expect((await poll())._json).toEqual({ status: "pending" });
+    });
+
+    it("hands over the secret token like POST /devices/token, with the owner's identity", async () => {
+      const code = await enrol();
+      await claim({ userCode: code }, OTHER_GOOGLE_ID);
+
+      const res = await poll();
+
+      expect(res._status).toBe(200);
+      expect(res._json.status).toBe("approved");
+      expect(res._json.secretToken).toMatch(/^[0-9a-f]{40}$/);
+      expect(res._json.googleClientId).toBe(CLIENT_ID);
+      expect(res._json.oidcIssuer).toBe(ISSUER);
+      expect(res._json.googleIdentity).toBe(`${CLIENT_ID}:${OTHER_GOOGLE_ID}`);
+      const device = await testPrisma.device.findUniqueOrThrow({
+        where: { id: DEVICE_ID },
+      });
+      expect(device.secretToken).toBe(res._json.secretToken);
+    });
+
+    it("does not create the token when the provider cannot be discovered", async () => {
+      await claim({ userCode: await enrol() });
+      // A fresh module, as the one under test has discovered the provider already
+      vi.resetModules();
+      vi.spyOn(Issuer, "discover").mockRejectedValue(new Error("unreachable"));
+      const fresh = await import("../src/enrollments");
+
+      await expect(call(fresh.Poll, bodyRequest({ deviceId: DEVICE_ID, secret: SECRET }))).rejects.toThrow(
+        "unreachable",
+      );
+      const device = await testPrisma.device.findUniqueOrThrow({ where: { id: DEVICE_ID } });
+      expect(device.secretToken).toBeNull();
+
+      vi.spyOn(Issuer, "discover").mockResolvedValue(
+        new Issuer({ issuer: ISSUER, jwks_uri: "https://login.example.test/jwks" }),
+      );
+      expect((await call(fresh.Poll, bodyRequest({ deviceId: DEVICE_ID, secret: SECRET })))._json.status).toBe("approved");
+    });
+
+    it("repeats the approved answer, with the same token, until the enrollment expires", async () => {
+      await claim({ userCode: await enrol() });
+
+      const first = await poll();
+      const second = await poll();
+
+      expect(second._json).toEqual(first._json);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(1);
+
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+      await rejection(poll(), 404);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+      const device = await testPrisma.device.findUniqueOrThrow({
+        where: { id: DEVICE_ID },
+      });
+      expect(device.secretToken).toBe(first._json.secretToken);
+    });
+
+    it("gives the same token to two polls made at once", async () => {
+      await claim({ userCode: await enrol() });
+
+      const results = await Promise.all([poll(), poll(), poll()]);
+
+      expect(new Set(results.map(r => r._json.secretToken)).size).toBe(1);
+      expect(results[0]._json.status).toBe("approved");
+    });
+
+    it("repeats the rejected answer until the enrollment expires", async () => {
+      const code = await enrol();
+      await call(Reject, sessionRequest({ userCode: code }));
+
+      expect((await poll())._json).toEqual({ status: "rejected" });
+      expect((await poll())._json).toEqual({ status: "rejected" });
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+      await rejection(poll(), 404);
+    });
+
+    it("answers 404, and the same, for an unknown device, a wrong secret and an expired enrollment", async () => {
+      await enrol();
+      const errors: unknown[] = [];
+      for (const body of [
+        { deviceId: "enrollments-test-unknown" },
+        { secret: "wrong" },
+      ]) {
+        errors.push(await poll(body).catch(e => e));
+      }
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+      errors.push(await poll().catch(e => e));
+
+      for (const error of errors) expect(error).toMatchObject({ status: 404 });
+      expect(new Set(errors.map(e => (e as Error).message)).size).toBe(1);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+    });
+
+    it("does not hand a token to a wrong secret after the code is claimed", async () => {
+      await claim({ userCode: await enrol() });
+
+      await rejection(poll({ secret: "wrong" }), 404);
+      const device = await testPrisma.device.findUniqueOrThrow({
+        where: { id: DEVICE_ID },
+      });
+      expect(device.secretToken).toBeNull();
+      expect((await poll())._json.status).toBe("approved");
+    });
+
+    it("answers 404 when the owner removed the device before it collected the token", async () => {
+      await claim({ userCode: await enrol() });
+      await testPrisma.device.delete({ where: { id: DEVICE_ID } });
+
+      await rejection(poll(), 404);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+    });
+
+    it("never issues a token to a Device row its enrollment did not create", async () => {
+      await claim({ userCode: await enrol() });
+      // The device is removed behind the handlers' back and a new one, from
+      // another account, takes the id before the old approval is collected
+      await testPrisma.device.delete({ where: { id: DEVICE_ID } });
+      const other = await testPrisma.user.findUniqueOrThrow({
+        where: { googleId: OTHER_GOOGLE_ID },
+      });
+      await testPrisma.device.create({ data: { id: DEVICE_ID, userId: other.id } });
+
+      await rejection(poll(), 404);
+      const device = await testPrisma.device.findUniqueOrThrow({
+        where: { id: DEVICE_ID },
+      });
+      expect(device.secretToken).toBeNull();
+    });
+
+    it("answers 404 for an approval that expires while the poll waits for the row", async () => {
+      await claim({ userCode: await enrol() });
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() + 1000) },
+      });
+
+      await rejection(
+        whileRowIsLocked(DEVICE_ID, 1500, () => poll()),
+        404,
+      );
+      const device = await testPrisma.device.findUniqueOrThrow({
+        where: { id: DEVICE_ID },
+      });
+      expect(device.secretToken).toBeNull();
+    });
+
+    it.each([
+      ["no body", undefined],
+      ["no deviceId", { secret: SECRET }],
+      ["no secret", { deviceId: DEVICE_ID }],
+      ["a secret that is not a string", { deviceId: DEVICE_ID, secret: 7 }],
+      ["a very long secret", { deviceId: DEVICE_ID, secret: "s".repeat(257) }],
+    ])("answers 422 for %s", async (_label, body) => {
+      await rejection(call(Poll, bodyRequest(body)), 422);
+    });
+  });
+
+  describe("POST /devices/enrollments/claim", () => {
+    it("makes the device the caller's and approves the enrollment", async () => {
+      const code = await enrol();
+
+      const res = await claim({ userCode: code, name: "Rack 4" });
+
+      expect(res._status).toBe(200);
+      expect(res._json).toEqual({ deviceId: DEVICE_ID, name: "Rack 4" });
+      const device = await testPrisma.device.findUniqueOrThrow({
+        where: { id: DEVICE_ID },
+        include: { user: true },
+      });
+      expect(device.user.googleId).toBe(GOOGLE_ID);
+      expect(device.name).toBe("Rack 4");
+      expect(device.secretToken).toBeNull();
+      const enrollment = await testPrisma.deviceEnrollment.findFirstOrThrow({
+        where: { deviceId: DEVICE_ID },
+      });
+      expect(enrollment.status).toBe("approved");
+    });
+
+    it("answers a null name when none is given", async () => {
+      expect((await claim({ userCode: await enrol() }))._json).toEqual({
+        deviceId: DEVICE_ID,
+        name: null,
+      });
+    });
+
+    it("compares the code ignoring case and the dash", async () => {
+      const code = await enrol();
+      expect(
+        (await claim({ userCode: code.replace("-", "").toLowerCase() }))._status,
+      ).toBe(200);
+    });
+
+    it("answers 404 for an unknown code and for a malformed one, and does not approve anything", async () => {
+      await enrol();
+
+      await rejection(claim({ userCode: "BCDF-GHJK" }), 404);
+      await rejection(claim({ userCode: "not a code" }), 404);
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+    });
+
+    it("answers 404 for an expired code, the same as for an unknown one", async () => {
+      const code = await enrol();
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+
+      const expired = await claim({ userCode: code }).catch(e => e);
+      const unknown = await claim({ userCode: "BCDF-GHJK" }).catch(e => e);
+
+      expect(expired).toMatchObject({ status: 404 });
+      expect(expired.message).toBe(unknown.message);
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+    });
+
+    it("answers 409 when the device was adopted after the enrollment began", async () => {
+      const code = await enrol();
+      const other = await testPrisma.user.findUniqueOrThrow({
+        where: { googleId: OTHER_GOOGLE_ID },
+      });
+      await testPrisma.device.create({ data: { id: DEVICE_ID, userId: other.id } });
+
+      await rejection(claim({ userCode: code }), 409);
+      const device = await testPrisma.device.findUniqueOrThrow({
+        where: { id: DEVICE_ID },
+      });
+      expect(device.userId).toBe(other.id);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+    });
+
+    it("lets exactly one of two concurrent claims of a code win", async () => {
+      const code = await enrol();
+
+      const results = await Promise.allSettled([
+        claim({ userCode: code }, GOOGLE_ID),
+        claim({ userCode: code }, OTHER_GOOGLE_ID),
+      ]);
+
+      const won = results.filter(
+        r => r.status === "fulfilled",
+      ) as PromiseFulfilledResult<any>[];
+      expect(won).toHaveLength(1);
+      expect(results.find(r => r.status === "rejected")).toMatchObject({
+        reason: { status: 404 },
+      });
+      const device = await testPrisma.device.findUniqueOrThrow({
+        where: { id: DEVICE_ID },
+        include: { user: true },
+      });
+      const winner = results[0].status === "fulfilled" ? GOOGLE_ID : OTHER_GOOGLE_ID;
+      expect(device.user.googleId).toBe(winner);
+    });
+
+    it("does not let a claim that races the expiry succeed", async () => {
+      const code = await enrol();
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() - 1) },
+      });
+
+      await rejection(claim({ userCode: code }), 404);
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+    });
+
+    it("answers a repeated claim by the same user with the same result and keeps the approval", async () => {
+      const code = await enrol();
+      const first = await claim({ userCode: code, name: "Rack" });
+
+      const again = await claim({ userCode: code, name: "Other name" });
+
+      expect(again._status).toBe(200);
+      expect(again._json).toEqual(first._json);
+      expect((await poll())._json.status).toBe("approved");
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(1);
+    });
+
+    it("answers a claim of an approved code by another user with 404 and keeps the approval", async () => {
+      const code = await enrol();
+      await claim({ userCode: code });
+
+      await rejection(claim({ userCode: code }, OTHER_GOOGLE_ID), 404);
+      const device = await testPrisma.device.findUniqueOrThrow({
+        where: { id: DEVICE_ID },
+        include: { user: true },
+      });
+      expect(device.user.googleId).toBe(GOOGLE_ID);
+      expect((await poll())._json.status).toBe("approved");
+    });
+
+    it("lets two concurrent claims by one user both succeed, and the device still collects its token", async () => {
+      const code = await enrol();
+
+      const results = await Promise.all([
+        claim({ userCode: code }),
+        claim({ userCode: code }),
+      ]);
+
+      expect(results.map(r => r._status)).toEqual([200, 200]);
+      expect(results[1]._json).toEqual(results[0]._json);
+      expect((await poll())._json.status).toBe("approved");
+    });
+
+    it("does not let a claim succeed when the code expires while it waits for the row", async () => {
+      const code = await enrol();
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() + 1000) },
+      });
+
+      await rejection(
+        whileRowIsLocked(DEVICE_ID, 1500, () => claim({ userCode: code })),
+        404,
+      );
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+    });
+
+    it("does not claim a rejected code", async () => {
+      const code = await enrol();
+      await call(Reject, sessionRequest({ userCode: code }));
+
+      await rejection(claim({ userCode: code }), 404);
+    });
+
+    it.each([
+      ["no userCode", {}],
+      ["a userCode that is not a string", { userCode: 7 }],
+      ["a name that is not a string", { userCode: "BCDF-GHJK", name: 7 }],
+      ["a very long name", { userCode: "BCDF-GHJK", name: "n".repeat(101) }],
+    ])("answers 422 for %s", async (_label, body) => {
+      await rejection(claim(body), 422);
+    });
+
+    it("answers 401 for a user the cloud does not know", async () => {
+      await rejection(claim({ userCode: await enrol() }, "enrollments-test-nobody"), 401);
+    });
+  });
+
+  describe("POST /devices/enrollments/reject", () => {
+    it("answers 204 and marks the enrollment rejected", async () => {
+      const code = await enrol();
+
+      const res = await call(Reject, sessionRequest({ userCode: code.toLowerCase() }));
+
+      expect(res._status).toBe(204);
+      const enrollment = await testPrisma.deviceEnrollment.findFirstOrThrow({
+        where: { deviceId: DEVICE_ID },
+      });
+      expect(enrollment.status).toBe("rejected");
+    });
+
+    it("answers 404 for an unknown, an expired and an already claimed code", async () => {
+      const code = await enrol();
+      await rejection(call(Reject, sessionRequest({ userCode: "BCDF-GHJK" })), 404);
+      await rejection(call(Reject, sessionRequest({ userCode: "x" })), 404);
+
+      await claim({ userCode: code });
+      await rejection(call(Reject, sessionRequest({ userCode: code })), 404);
+
+      await testPrisma.device.delete({ where: { id: DEVICE_ID } });
+      await testPrisma.deviceEnrollment.deleteMany({ where: { deviceId: DEVICE_ID } });
+      const expiring = await enrol();
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+      await rejection(call(Reject, sessionRequest({ userCode: expiring })), 404);
+    });
+
+    it("does not reject a code that expires while the request waits for the row", async () => {
+      const code = await enrol();
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() + 1000) },
+      });
+
+      await rejection(
+        whileRowIsLocked(DEVICE_ID, 1500, () =>
+          call(Reject, sessionRequest({ userCode: code })),
+        ),
+        404,
+      );
+    });
+
+    it("answers 422 without a userCode", async () => {
+      await rejection(call(Reject, sessionRequest({})), 422);
+    });
+  });
+
+  describe("pending list", () => {
+    it("lists every pending enrollment, not only the first 100", async () => {
+      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
+      const alphabet = "BCDFGHJKLMNPQRSTVWXZ";
+      await testPrisma.deviceEnrollment.createMany({
+        data: Array.from({ length: 101 }, (_, n) => ({
+          deviceId: `enrollments-test-many-${n}`,
+          secretHash: SECRET_HASH,
+          userCode: `${alphabet[Math.floor(n / 20)]}${alphabet[n % 20]}BCDFGH`,
+          expiresAt: new Date(Date.now() + 60_000),
+        })),
+      });
+
+      const res = await call(List, sessionRequest(undefined));
+
+      expect(
+        res._json.filter((e: any) => e.deviceId.startsWith("enrollments-test-many-")),
+      ).toHaveLength(101);
+    });
+
+    it("reports in /settings whether the list is on", async () => {
+      expect((await call(Settings, sessionRequest(undefined)))._json).toEqual({
+        pendingList: false,
+      });
+
+      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
+      expect((await call(Settings, sessionRequest(undefined)))._json).toEqual({
+        pendingList: true,
+      });
+
+      vi.stubEnv("ENROLLMENT_PENDING_LIST", "yes");
+      expect((await call(Settings, sessionRequest(undefined)))._json).toEqual({
+        pendingList: false,
+      });
+    });
+
+    it("answers 404 when the flag is off, even with pending enrollments", async () => {
+      await enrol();
+      await rejection(call(List, sessionRequest(undefined)), 404);
+    });
+
+    it("lists pending, unexpired enrollments when the flag is on", async () => {
+      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
+      const code = await enrol();
+      const rejected = await create({ deviceId: "enrollments-test-rejected" });
+      await call(Reject, sessionRequest({ userCode: rejected._json.userCode }));
+      await testPrisma.deviceEnrollment.create({
+        data: {
+          deviceId: "enrollments-test-expired",
+          secretHash: SECRET_HASH,
+          userCode: "BCDFGHJK",
+          expiresAt: new Date(Date.now() - 1000),
+        },
+      });
+
+      const res = await call(List, sessionRequest(undefined));
+
+      expect(res._status).toBe(200);
+      const mine = res._json.filter((e: any) =>
+        e.deviceId.startsWith("enrollments-test-"),
+      );
+      expect(mine).toHaveLength(1);
+      expect(mine.map((e: any) => [e.deviceId, e.userCode])).toEqual([[DEVICE_ID, code]]);
+      expect(Object.keys(mine[0]).sort()).toEqual([
+        "createdAt",
+        "deviceId",
+        "expiresAt",
+        "userCode",
+      ]);
+    });
+  });
+  describe("removing a device", () => {
+    const deleteRequest = (headers: Record<string, string> = {}): Request =>
+      ({
+        headers,
+        params: { id: DEVICE_ID },
+        session: {
+          id_token: unsignedJwt({
+            iss: "https://accounts.google.com",
+            sub: GOOGLE_ID,
+            exp: Math.floor(Date.now() / 1000) + 600,
+          }),
+        },
+      }) as unknown as Request;
+
+    const approvedAndCollected = async () => {
+      await claim({ userCode: await enrol() });
+      return (await poll())._json.secretToken as string;
+    };
+
+    it("removes the device's enrollments when the owner deletes it", async () => {
+      await approvedAndCollected();
+
+      await call(Delete, deleteRequest());
+
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+    });
+
+    it("removes the device's enrollments when the device deletes itself", async () => {
+      const secretToken = await approvedAndCollected();
+
+      await call(Delete, deleteRequest({ authorization: `Bearer ${secretToken}` }));
+
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+    });
+  });
+});

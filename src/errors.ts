@@ -54,6 +54,14 @@ export class UnprocessableEntityError extends HttpError {
   }
 }
 
+export class TooManyRequestsError extends HttpError {
+  constructor(message?: string, code?: string) {
+    super(429, message);
+    this.code = code;
+    this.name = "TooManyRequestsError";
+  }
+}
+
 export class InternalServerError extends HttpError {
   constructor(message?: string, code?: string) {
     super(500, message);

@@ -122,7 +122,11 @@ export const Delete = async (
     const hasDevice = await prisma.device.findUnique({ where: { secretToken } });
     if (!hasDevice) throw new NotFoundError("Device not found");
 
-    await prisma.device.delete({ where: { secretToken } });
+    // An enrollment approved for this device must not outlive it
+    await prisma.$transaction([
+      prisma.device.delete({ where: { secretToken } }),
+      prisma.deviceEnrollment.deleteMany({ where: { deviceId: hasDevice.id } }),
+    ]);
     return res.status(204).send();
   }
 
@@ -133,7 +137,10 @@ export const Delete = async (
   const { id } = req.params;
   if (!id) throw new UnprocessableEntityError("Missing device id in params");
 
-  await prisma.device.delete({ where: { id, user: { googleId: sub } } });
+  await prisma.$transaction(async tx => {
+    await tx.device.delete({ where: { id, user: { googleId: sub } } });
+    await tx.deviceEnrollment.deleteMany({ where: { deviceId: id } });
+  });
 
   // We just removed the device, so we should close any running open socket connections
   const conn = activeConnections.get(id);

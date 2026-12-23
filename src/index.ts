@@ -7,6 +7,7 @@ import 'dotenv/config';
 import "./env";
 
 import * as Devices from "./devices";
+import * as Enrollments from "./enrollments";
 import * as OIDC from "./oidc";
 import * as Webrtc from "./webrtc";
 import * as Releases from "./releases";
@@ -57,6 +58,7 @@ declare global {
 
       ALLOWED_IDENTITIES?: string;
       RELEASE_SYNC_TOKEN?: string;
+      ENROLLMENT_PENDING_LIST?: string;
     }
   }
 }
@@ -150,6 +152,13 @@ if (r2Configured) {
 }
 
 app.get("/devices", authenticated, Devices.List);
+// Before /devices/:id, which would take "enrollments" for a device id
+app.post("/devices/enrollments", Enrollments.createLimit, Enrollments.Create);
+app.post("/devices/enrollments/poll", Enrollments.pollLimit, Enrollments.Poll);
+app.post("/devices/enrollments/claim", authenticated, Enrollments.userLimit, Enrollments.Claim);
+app.post("/devices/enrollments/reject", authenticated, Enrollments.userLimit, Enrollments.Reject);
+app.get("/devices/enrollments/settings", authenticated, Enrollments.Settings);
+app.get("/devices/enrollments", authenticated, Enrollments.List);
 app.get("/devices/:id", authenticated, Devices.Retrieve);
 app.post("/devices/token", Devices.Token);
 app.put("/devices/:id", authenticated, Devices.Update);
