@@ -73,6 +73,26 @@ The reference defaults to `https://api.jetkvm.com`. Update checks that depend
 on the rollout table differ unless both databases have the same rollout
 percentages.
 
+### Device enrollment
+
+A device with no browser can ask to be enrolled. It shows a short user code, a signed-in user claims the code in the web app, and the device collects its credential by polling with a secret that only it knows.
+
+| Route | Auth | |
+| --- | --- | --- |
+| `POST /devices/enrollments` | none | Body `{ deviceId, secretHash }`, the hash being the hex SHA-256 of the device's secret. Answers `201 { userCode, expiresAt, interval }`; `409` if the device exists, `422` for a malformed body, `429` past 3 pending enrollments for the device or 10000 live enrollments in all. |
+| `POST /devices/enrollments/poll` | none | Body `{ deviceId, secret }`. Answers `{ status: "pending" }`, then `{ status: "approved", secretToken, googleClientId, googleIdentity }` or `{ status: "rejected" }`. `googleIdentity` is `<GOOGLE_CLIENT_ID>:<googleId of the claiming user>`, the device's owner identity. The token is created on the first approved poll, and every later poll with the secret gets the same answer until the enrollment expires, so a device that lost the response can ask again. `404` for an unknown or expired enrollment or a wrong secret. |
+| `POST /devices/enrollments/claim` | session | Body `{ userCode, name? }`. Adds the device to the caller's account and answers `{ deviceId, name }`; the same user repeating the claim gets the same answer. `404` for an unknown or expired code, or one another user already claimed; `409` if the device is adopted. |
+| `POST /devices/enrollments/reject` | session | Body `{ userCode }`. Answers `204`; `404` as for claim. |
+| `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`. |
+| `GET /devices/enrollments` | session | The pending enrollments, `{ deviceId, userCode, createdAt, expiresAt }` each. `404` unless `ENROLLMENT_PENDING_LIST=true`. |
+
+Enrollments expire after 15 minutes (an approved or rejected one is kept until then, and removed with its device when the device is deleted). Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim and reject per user, with `429`.
+
+- The address is the one named by `REAL_IP_HEADER`, as for the device WebSocket. Behind a reverse proxy, set it to a header the proxy sets itself and overwrites on every request; without it every client shares the proxy's address and one budget, and a header the client can set makes the limit meaningless.
+- The limits are per process. The counts are kept in memory (up to 10000 keys per limiter), so with several instances each one limits on its own, and a restart clears them.
+
+`ENROLLMENT_PENDING_LIST` is off by default. When it is on, every signed-in user can see the device id and code of every pending enrollment, so turn it on only where every user is trusted, such as a self-hosted install.
+
 ## Self-Hosting
 
 For self-hosting, use the default compose file which runs the complete stack:

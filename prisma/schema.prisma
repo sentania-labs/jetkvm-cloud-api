@@ -31,6 +31,23 @@ model Device {
   tempToken          String?
   tempTokenExpiresAt DateTime?
   secretToken        String?   @unique
+  // The enrollment whose claim created this row, so that only it may issue the token
+  enrollmentId       BigInt?
+}
+
+// A device asked the cloud to enrol it and waits for a signed-in user to claim
+// its user code. Only the hash of the device's secret is stored.
+model DeviceEnrollment {
+  id         BigInt   @id @default(autoincrement())
+  deviceId   String
+  userCode   String   @unique // 8 characters, stored without the dash
+  secretHash String // lowercase hex SHA-256 of the device's secret
+  status     String   @default("pending") // "pending", "approved" or "rejected"
+  createdAt  DateTime @default(now())
+  expiresAt  DateTime
+
+  @@unique([deviceId, secretHash])
+  @@index([expiresAt])
 }
 
 model TurnActivity {
