@@ -45,6 +45,7 @@ model DeviceEnrollment {
   status     String   @default("pending") // "pending", "approved" or "rejected"
   createdAt  DateTime @default(now())
   expiresAt  DateTime
+  screen     Bytes? // JPEG of the screen the device sees, kept while the enrollment is pending
 
   @@unique([deviceId, secretHash])
   @@index([expiresAt])

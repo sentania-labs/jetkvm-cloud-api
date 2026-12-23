@@ -12,8 +12,18 @@ vi.mock("../src/auth", () => ({
   verifySession: async () => ({ sub: "enrollments-test-google-id" }),
 }));
 
-const { Claim, Create, List, Poll, Reject, Settings, createLimit, enrollmentTtlSeconds } =
-  await import("../src/enrollments");
+const {
+  Claim,
+  Create,
+  List,
+  Lookup,
+  Poll,
+  Reject,
+  Screen,
+  Settings,
+  createLimit,
+  enrollmentTtlSeconds,
+} = await import("../src/enrollments");
 const { Delete } = await import("../src/devices");
 
 const GOOGLE_ID = "enrollments-test-google-id";
@@ -23,6 +33,12 @@ const SECRET = "enrollments-test-secret";
 const SECRET_HASH = createHash("sha256").update(SECRET).digest("hex");
 const CLIENT_ID = "enrollments-test-client-id";
 const CODE_PATTERN = /^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/;
+const MAX_SCREEN_BYTES = 64 * 1024;
+
+/** Bytes that begin like a JPEG, which is all the cloud looks at. */
+function jpeg(size = 2048): Buffer {
+  return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(size - 4, 7)]);
+}
 
 function unsignedJwt(payload: Record<string, unknown>): string {
   const encode = (value: unknown) =>
@@ -41,10 +57,27 @@ function sessionRequest(body: unknown, sub = GOOGLE_ID): Request {
   } as unknown as Request;
 }
 
-function mockResponse(): Response & { _json: any; _status: number } {
+function queryRequest(query: Record<string, unknown>, sub = GOOGLE_ID): Request {
+  return { ...sessionRequest(undefined, sub), query } as unknown as Request;
+}
+
+type MockResponse = Response & {
+  _json: any;
+  _status: number;
+  _headers: Record<string, string>;
+  _body: any;
+};
+
+function mockResponse(): MockResponse {
   const res = {
     _json: null,
     _status: 200,
+    _headers: {} as Record<string, string>,
+    _body: undefined,
+    set: vi.fn(function (this: any, headers: Record<string, string>) {
+      Object.assign(this._headers, headers);
+      return this;
+    }),
     status: vi.fn(function (this: any, code: number) {
       this._status = code;
       return this;
@@ -53,11 +86,12 @@ function mockResponse(): Response & { _json: any; _status: number } {
       this._json = data;
       return this;
     }),
-    send: vi.fn(function (this: any) {
+    send: vi.fn(function (this: any, body?: unknown) {
+      this._body = body;
       return this;
     }),
   };
-  return res as unknown as Response & { _json: any; _status: number };
+  return res as unknown as MockResponse;
 }
 
 async function call(
@@ -74,6 +108,10 @@ const create = (body: Record<string, unknown> = {}) =>
 const poll = (body: Record<string, unknown> = {}) =>
   call(Poll, bodyRequest({ deviceId: DEVICE_ID, secret: SECRET, ...body }));
 const claim = (body: unknown, sub?: string) => call(Claim, sessionRequest(body, sub));
+const lookup = (userCode: unknown) => call(Lookup, queryRequest({ userCode }));
+const screen = (userCode: unknown) => call(Screen, queryRequest({ userCode }));
+const storedScreen = async (deviceId = DEVICE_ID) =>
+  (await testPrisma.deviceEnrollment.findFirstOrThrow({ where: { deviceId } })).screen;
 
 async function enrol(): Promise<string> {
   return (await create())._json.userCode;
@@ -291,6 +329,61 @@ describe("device enrollment", () => {
       expect(
         (await create({ deviceId: live.deviceId }))._json.userCode.replace("-", ""),
       ).toBe(live.userCode);
+    });
+
+    it("stores the screen image a device sends, decoded", async () => {
+      const image = jpeg();
+
+      expect((await create({ screen: image.toString("base64") }))._status).toBe(201);
+
+      expect(Buffer.from((await storedScreen())!).equals(image)).toBe(true);
+    });
+
+    it("stores no image when the device sends none", async () => {
+      await create();
+
+      expect(await storedScreen()).toBeNull();
+    });
+
+    it("takes an image of exactly 64 KiB and answers 422 for one byte more", async () => {
+      const largest = jpeg(MAX_SCREEN_BYTES);
+      await rejection(create({ screen: jpeg(MAX_SCREEN_BYTES + 1).toString("base64") }), 422);
+      // Two more bytes fill the last base64 group, so the text is no longer
+      await rejection(create({ screen: jpeg(MAX_SCREEN_BYTES + 2).toString("base64") }), 422);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+
+      expect((await create({ screen: largest.toString("base64") }))._status).toBe(201);
+      expect((await storedScreen())!.length).toBe(MAX_SCREEN_BYTES);
+    });
+
+    it.each([
+      ["a screen that is not a string", 7],
+      ["a null screen", null],
+      ["an empty screen", ""],
+      ["a screen that is not base64", "not base64!"],
+      ["a screen in URL-safe base64", Buffer.from([0xff, 0xd8, 0xff, 0xfb, 0xff]).toString("base64url")],
+      ["a screen without its base64 padding", jpeg(8).toString("base64").replace(/=+$/, "")],
+      ["a screen with a line break in it", `${jpeg(9).toString("base64")}\n`],
+      ["a screen that is a PNG", Buffer.from("89504e470d0a1a0a", "hex").toString("base64")],
+      ["a screen that is HTML", Buffer.from("<html><script>").toString("base64")],
+      ["a screen cut off inside the JPEG marker", Buffer.from([0xff, 0xd8]).toString("base64")],
+    ])("answers 422 for %s and stores nothing", async (_label, value) => {
+      await rejection(create({ screen: value }), 422);
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+    });
+
+    it("keeps the first image when the same request is repeated with another", async () => {
+      const first = jpeg(100);
+      const code = (await create({ screen: first.toString("base64") }))._json.userCode;
+
+      const again = await create({ screen: jpeg(200).toString("base64") });
+
+      expect(again._json.userCode).toBe(code);
+      expect(Buffer.from((await storedScreen())!).equals(first)).toBe(true);
     });
 
     it("deletes expired enrollments, so they do not count toward the cap", async () => {
@@ -709,6 +802,245 @@ describe("device enrollment", () => {
     });
   });
 
+  describe("GET /devices/enrollments/lookup", () => {
+    it("answers what a pending code stands for and claims nothing", async () => {
+      const created = await create();
+
+      const res = await lookup(created._json.userCode);
+
+      expect(res._status).toBe(200);
+      const row = await testPrisma.deviceEnrollment.findFirstOrThrow({
+        where: { deviceId: DEVICE_ID },
+      });
+      expect(res._json).toEqual({
+        deviceId: DEVICE_ID,
+        createdAt: row.createdAt.toISOString(),
+        expiresAt: created._json.expiresAt,
+        hasScreen: false,
+      });
+      expect(row.status).toBe("pending");
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+      expect((await poll())._json).toEqual({ status: "pending" });
+    });
+
+    it("says when there is a screen image", async () => {
+      const created = await create({ screen: jpeg().toString("base64") });
+
+      expect((await lookup(created._json.userCode))._json.hasScreen).toBe(true);
+    });
+
+    it("compares the code ignoring case and the dash", async () => {
+      const code = await enrol();
+
+      const res = await lookup(code.replace("-", "").toLowerCase());
+
+      expect(res._json.deviceId).toBe(DEVICE_ID);
+    });
+
+    it("answers 404, and the same, for an unknown, a malformed, an expired, a claimed and a rejected code", async () => {
+      const errors: any[] = [];
+      const failed = (promise: Promise<unknown>) =>
+        promise.then(
+          () => errors.push(undefined),
+          e => errors.push(e),
+        );
+
+      await failed(lookup("BCDF-GHJK"));
+      await failed(lookup("not a code"));
+
+      const expired = await enrol();
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+      await failed(lookup(expired));
+
+      const claimed = await enrol();
+      await claim({ userCode: claimed });
+      await failed(lookup(claimed));
+
+      const rejected = await create({ deviceId: "enrollments-test-rejected" });
+      await call(Reject, sessionRequest({ userCode: rejected._json.userCode }));
+      await failed(lookup(rejected._json.userCode));
+
+      expect(errors.map(e => e?.status)).toEqual([404, 404, 404, 404, 404]);
+      expect(new Set(errors.map(e => e.message)).size).toBe(1);
+    });
+
+    it.each([
+      ["no userCode", undefined],
+      ["a userCode given twice", ["BCDF-GHJK", "BCDF-GHJL"]],
+    ])("answers 422 for %s", async (_label, userCode) => {
+      await rejection(lookup(userCode), 422);
+    });
+  });
+
+  describe("GET /devices/enrollments/screen", () => {
+    it("serves the image as a JPEG that is shown in place and not cached or sniffed", async () => {
+      const image = jpeg();
+      const created = await create({ screen: image.toString("base64") });
+
+      const res = await screen(created._json.userCode.toLowerCase());
+
+      expect(res._status).toBe(200);
+      expect(res._headers).toEqual({
+        "Content-Type": "image/jpeg",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "inline",
+      });
+      expect(Buffer.isBuffer(res._body)).toBe(true);
+      expect(res._body.equals(image)).toBe(true);
+      // Looking does not claim
+      expect((await poll())._json).toEqual({ status: "pending" });
+    });
+
+    it("answers 404, and the same, for a code without an image and for an unknown code", async () => {
+      const code = await enrol();
+      const errors: any[] = [];
+      for (const userCode of [code, "BCDF-GHJK", "not a code"]) {
+        await screen(userCode).catch(e => errors.push(e));
+      }
+
+      expect(errors.map(e => e.status)).toEqual([404, 404, 404]);
+      expect(new Set(errors.map(e => e.message)).size).toBe(1);
+    });
+
+    it("answers 422 without a userCode", async () => {
+      await rejection(screen(undefined), 422);
+    });
+
+    it("no longer has the image once the enrollment expired, and the row is gone", async () => {
+      const created = await create({ screen: jpeg().toString("base64") });
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+
+      await rejection(screen(created._json.userCode), 404);
+
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+    });
+
+    it("drops the image when the code is claimed", async () => {
+      const created = await create({ screen: jpeg().toString("base64") });
+
+      await claim({ userCode: created._json.userCode });
+
+      await rejection(screen(created._json.userCode), 404);
+      expect(await storedScreen()).toBeNull();
+      // The device still collects its token
+      expect((await poll())._json.status).toBe("approved");
+    });
+
+    it("drops the image when the code is rejected", async () => {
+      const created = await create({ screen: jpeg().toString("base64") });
+
+      await call(Reject, sessionRequest({ userCode: created._json.userCode }));
+
+      await rejection(screen(created._json.userCode), 404);
+      expect(await storedScreen()).toBeNull();
+    });
+
+    it("removes the image with the enrollment when the device is adopted another way", async () => {
+      const created = await create({ screen: jpeg().toString("base64") });
+      const user = await testPrisma.user.findUniqueOrThrow({
+        where: { googleId: GOOGLE_ID },
+      });
+      await testPrisma.device.create({ data: { id: DEVICE_ID, userId: user.id } });
+
+      await rejection(claim({ userCode: created._json.userCode }), 409);
+
+      expect(
+        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+      ).toBe(0);
+    });
+
+    it.each([
+      ["lookup", lookup],
+      ["screen", screen],
+    ])("%s answers 404 for a pending code whose device was adopted meanwhile", async (_, get) => {
+      const created = await create({ screen: jpeg().toString("base64") });
+      expect((await get(created._json.userCode))._status).toBe(200);
+      const user = await testPrisma.user.findUniqueOrThrow({
+        where: { googleId: GOOGLE_ID },
+      });
+      await testPrisma.device.create({ data: { id: DEVICE_ID, userId: user.id } });
+
+      await rejection(get(created._json.userCode), 404);
+    });
+  });
+
+  describe("a device with several codes", () => {
+    const OTHER_SECRET = "enrollments-test-other-secret";
+    const otherHash = createHash("sha256").update(OTHER_SECRET).digest("hex");
+
+    it("removes the device's other enrollments when one of its codes is claimed", async () => {
+      const first = await create({ screen: jpeg().toString("base64") });
+      const second = await create({
+        secretHash: otherHash,
+        screen: jpeg().toString("base64"),
+      });
+      const decided = await create({ secretHash: "c".repeat(64) });
+      await call(Reject, sessionRequest({ userCode: decided._json.userCode }));
+      const unrelated = await create({ deviceId: "enrollments-test-unrelated" });
+
+      await claim({ userCode: first._json.userCode });
+
+      const rows = await testPrisma.deviceEnrollment.findMany({
+        where: { deviceId: DEVICE_ID },
+      });
+      expect(rows.map(r => [r.secretHash, r.status])).toEqual([[SECRET_HASH, "approved"]]);
+      // The second code shows and claims nothing any more
+      await rejection(lookup(second._json.userCode), 404);
+      await rejection(screen(second._json.userCode), 404);
+      await rejection(claim({ userCode: second._json.userCode }, OTHER_GOOGLE_ID), 404);
+      await rejection(poll({ secret: OTHER_SECRET }), 404);
+      // The claimed one still hands over its token, and other devices are untouched
+      expect((await poll())._json.status).toBe("approved");
+      expect((await lookup(unrelated._json.userCode))._status).toBe(200);
+    });
+
+    it("keeps the device's other enrollments when a claim does not go through", async () => {
+      const first = await create();
+      await create({ secretHash: otherHash });
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID, secretHash: SECRET_HASH },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+
+      await rejection(claim({ userCode: first._json.userCode }), 404);
+
+      expect((await poll({ secret: OTHER_SECRET }))._json).toEqual({ status: "pending" });
+    });
+
+    it("lets exactly one of two concurrent claims of a device's two codes win", async () => {
+      for (let round = 0; round < 5; round++) {
+        const first = await create();
+        const second = await create({ secretHash: otherHash });
+
+        const results = await Promise.allSettled([
+          claim({ userCode: first._json.userCode }),
+          claim({ userCode: second._json.userCode }, OTHER_GOOGLE_ID),
+        ]);
+
+        const won = results.filter(r => r.status === "fulfilled");
+        const lost = results.filter(r => r.status === "rejected") as PromiseRejectedResult[];
+        expect(won).toHaveLength(1);
+        // The loser's code is gone, or it found the device adopted
+        expect([404, 409]).toContain(lost[0].reason.status);
+        expect(
+          await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+        ).toBe(1);
+
+        await testPrisma.device.deleteMany({ where: { id: DEVICE_ID } });
+        await testPrisma.deviceEnrollment.deleteMany({ where: { deviceId: DEVICE_ID } });
+      }
+    });
+  });
+
   describe("pending list", () => {
     it("lists every pending enrollment, not only the first 100", async () => {
       vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
@@ -776,8 +1108,26 @@ describe("device enrollment", () => {
         "createdAt",
         "deviceId",
         "expiresAt",
+        "hasScreen",
         "userCode",
       ]);
+    });
+
+    it("tells for each row whether it has a screen image, without the image", async () => {
+      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
+      const image = jpeg();
+      await create({ screen: image.toString("base64") });
+      await create({ deviceId: "enrollments-test-blind" });
+
+      const res = await call(List, sessionRequest(undefined));
+
+      const mine = res._json.filter((e: any) =>
+        e.deviceId.startsWith("enrollments-test-"),
+      );
+      expect(
+        Object.fromEntries(mine.map((e: any) => [e.deviceId, e.hasScreen])),
+      ).toEqual({ [DEVICE_ID]: true, "enrollments-test-blind": false });
+      expect(JSON.stringify(res._json)).not.toContain(image.toString("base64"));
     });
   });
   describe("ENROLLMENT_TTL_SECONDS", () => {

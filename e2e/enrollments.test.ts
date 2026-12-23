@@ -83,6 +83,39 @@ describe("device enrollment", () => {
     },
   );
 
+  it("stores the screen image a device sends, up to 64 KiB", async () => {
+    const image = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      Buffer.alloc(64 * 1024 - 4, 7),
+    ]);
+
+    const created = await post("/devices/enrollments", {
+      deviceId: "e2e-enroll-5",
+      secretHash: sha256(Buffer.from("secret-5")),
+      screen: image.toString("base64"),
+    });
+
+    expect(created.status).toBe(201);
+    const row = await db.deviceEnrollment.findFirstOrThrow({
+      where: { deviceId: "e2e-enroll-5" },
+    });
+    expect(Buffer.from(row.screen!).equals(image)).toBe(true);
+  });
+
+  it.each([
+    ["larger than 64 KiB", Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(64 * 1024)])],
+    ["not a JPEG", Buffer.from("<html><script>alert(1)</script></html>")],
+  ])("answers 422 for a screen image that is %s", async (_label, image) => {
+    const created = await post("/devices/enrollments", {
+      deviceId: "e2e-enroll-6",
+      secretHash: sha256(Buffer.from("secret-6")),
+      screen: image.toString("base64"),
+    });
+
+    expect(created.status).toBe(422);
+    expect(await db.deviceEnrollment.count({ where: { deviceId: "e2e-enroll-6" } })).toBe(0);
+  });
+
   it("answers 422 for a malformed request", async () => {
     const response = await post("/devices/enrollments", { deviceId: "e2e-enroll-2" });
     expect(response.status).toBe(422);
@@ -92,6 +125,8 @@ describe("device enrollment", () => {
     for (const [method, path] of [
       ["GET", "/devices/enrollments"],
       ["GET", "/devices/enrollments/settings"],
+      ["GET", "/devices/enrollments/lookup?userCode=BCDF-GHJK"],
+      ["GET", "/devices/enrollments/screen?userCode=BCDF-GHJK"],
       ["POST", "/devices/enrollments/claim"],
       ["POST", "/devices/enrollments/reject"],
     ]) {
