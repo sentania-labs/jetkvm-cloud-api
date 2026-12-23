@@ -1,0 +1,479 @@
+From 8d0cda626b3cd034974928b4c01df4fffcb753af Mon Sep 17 00:00:00 2001
+From: sentania <scottb@sentania.net>
+Date: Wed, 23 Dec 2026 16:12:52 -0600
+Subject: [PATCH] feat(devices): make the enrollment lifetime configurable
+
+ENROLLMENT_TTL_SECONDS sets how long a pending enrollment lives and how
+long an approved or rejected one stays for the device to collect the
+answer, counted from the claim or the rejection. It defaults to 900, as
+before, and takes a whole number of seconds from 60 to 86400. Unset or
+empty means the default. With any other value the API does not start,
+and the error names the variable, the range and the value.
+
+The lifetime is read once, when the module loads. expiresAt in the
+answers follows it, since the database still sets the expiry.
+
+With a long lifetime, 10 requests a minute would let one client address
+fill the 10000 live enrollments, so an address also gets at most 100
+requests to create an enrollment per lifetime.
+---
+ .env.example             |   3 +
+ README.md                |   4 +-
+ e2e/enrollments.test.ts  |  37 +++++++-
+ e2e/global-setup.ts      |   5 +
+ src/enrollments.ts       |  51 ++++++++--
+ src/index.ts             |   1 +
+ test/enrollments.test.ts | 196 ++++++++++++++++++++++++++++++++++++++-
+ 7 files changed, 282 insertions(+), 15 deletions(-)
+
+diff --git a/.env.example b/.env.example
+index 40ae1b6..3833423 100644
+--- a/.env.example
++++ b/.env.example
+@@ -61,3 +61,6 @@ RELEASE_SYNC_TOKEN=
+ # Let every signed-in user list the pending device enrollments (GET /devices/enrollments).
+ # Only for deployments where all users are trusted. Off unless set to "true".
+ ENROLLMENT_PENDING_LIST=
++
++# How long a device enrollment lives, in seconds (60 to 86400). Leave empty for the default, 900.
++ENROLLMENT_TTL_SECONDS=
+diff --git a/README.md b/README.md
+index 2797368..8e66b53 100644
+--- a/README.md
++++ b/README.md
+@@ -86,11 +86,13 @@ A device with no browser can ask to be enrolled. It shows a short user code, a s
+ | `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`. |
+ | `GET /devices/enrollments` | session | The pending enrollments, `{ deviceId, userCode, createdAt, expiresAt }` each. `404` unless `ENROLLMENT_PENDING_LIST=true`. |
+ 
+-Enrollments expire after 15 minutes (an approved or rejected one is kept until then, and removed with its device when the device is deleted). Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim and reject per user, with `429`.
++Enrollments expire after 15 minutes by default (an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim and reject per user, with `429`. A client address can ask for an enrollment 10 times a minute and 100 times per enrollment lifetime (15 minutes by default), so one address cannot fill the 10000 live enrollments on its own.
+ 
+ - The address is the one named by `REAL_IP_HEADER`, as for the device WebSocket. Behind a reverse proxy, set it to a header the proxy sets itself and overwrites on every request; without it every client shares the proxy's address and one budget, and a header the client can set makes the limit meaningless.
+ - The limits are per process. The counts are kept in memory (up to 10000 keys per limiter), so with several instances each one limits on its own, and a restart clears them.
+ 
++`ENROLLMENT_TTL_SECONDS` sets that lifetime: how long a code can be claimed, and how long the device then has to collect its credential or learn that it was rejected. It takes a whole number of seconds from 60 to 86400 (24 hours) and defaults to 900; unset or empty means the default, and with any other value the API does not start. `expiresAt` in the answers follows it, and so does the window of the 100 requests per client address.
++
+ `ENROLLMENT_PENDING_LIST` is off by default. When it is on, every signed-in user can see the device id and code of every pending enrollment, so turn it on only where every user is trusted, such as a self-hosted install.
+ 
+ ## Self-Hosting
+diff --git a/e2e/enrollments.test.ts b/e2e/enrollments.test.ts
+index 2927f02..edb5659 100644
+--- a/e2e/enrollments.test.ts
++++ b/e2e/enrollments.test.ts
+@@ -1,5 +1,10 @@
+-import { beforeEach, describe, expect, it } from "vitest";
+-import { api, db, sha256 } from "./helpers";
++import { afterAll, beforeEach, describe, expect, inject, it } from "vitest";
++import { api, db, ownApiEnv, sha256 } from "./helpers";
++import { spawnApi } from "./support";
++
++// The APIs that a test starts to see them stop, should one start after all
++const started: { server: { kill(): void } }[] = [];
++afterAll(() => started.forEach(own => own.server.kill()));
+ 
+ beforeEach(async () => {
+   await db.deviceEnrollment.deleteMany({
+@@ -43,6 +48,34 @@ describe("device enrollment", () => {
+     expect(wrong.status).toBe(404);
+   });
+ 
++  it("gives an enrollment the lifetime set in ENROLLMENT_TTL_SECONDS", async () => {
++    const seconds = inject("enrollmentTtlSeconds");
++
++    const created = await post("/devices/enrollments", {
++      deviceId: "e2e-enroll-4",
++      secretHash: sha256(Buffer.from("secret-4")),
++    });
++
++    const { expiresAt } = await created.json();
++    const expiresIn = new Date(expiresAt).getTime() - Date.now();
++    expect(expiresIn).toBeGreaterThan((seconds - 30) * 1000);
++    expect(expiresIn).toBeLessThanOrEqual(seconds * 1000 + 1000);
++  });
++
++  it.each(["59", "86401", "15m"])(
++    "does not start with ENROLLMENT_TTL_SECONDS=%s",
++    async value => {
++      // An API of its own, with the run's settings and this lifetime
++      const own = await spawnApi(ownApiEnv({ ENROLLMENT_TTL_SECONDS: value }));
++      started.push(own);
++
++      expect(await own.exited).toBe(1);
++      expect(own.output()).toContain(
++        `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 86400, got "${value}"`,
++      );
++    },
++  );
++
+   it("answers 422 for a malformed request", async () => {
+     const response = await post("/devices/enrollments", { deviceId: "e2e-enroll-2" });
+     expect(response.status).toBe(422);
+diff --git a/e2e/global-setup.ts b/e2e/global-setup.ts
+index 737d3c2..3f60856 100644
+--- a/e2e/global-setup.ts
++++ b/e2e/global-setup.ts
+@@ -37,6 +37,8 @@ const DATABASE_URL =
+ const S3_ENDPOINT = process.env.E2E_S3_ENDPOINT ?? "http://127.0.0.1:8333";
+ const BUCKET = "jetkvm-e2e";
+ const APP_ORIGIN = "https://app.e2e.test";
++// Not the default, so the tests see that the API reads it
++const ENROLLMENT_TTL_SECONDS = 1200;
+ 
+ declare module "vitest" {
+   export interface ProvidedContext {
+@@ -54,6 +56,7 @@ declare module "vitest" {
+     oidcIssuer: string;
+     /** The private key the test provider signs ID tokens with. */
+     oidcKey: JWK;
++    enrollmentTtlSeconds: number;
+   }
+ }
+ 
+@@ -173,6 +176,7 @@ export default async function setup(project: TestProject) {
+     REAL_IP_HEADER: "x-real-ip",
+     ICE_SERVERS: iceServer,
+     RELEASE_SYNC_TOKEN: syncToken,
++    ENROLLMENT_TTL_SECONDS: String(ENROLLMENT_TTL_SECONDS),
+   };
+   const { url: apiUrl, server, log } = await startApi(apiEnv).catch(async error => {
+     await provider.close();
+@@ -208,6 +212,7 @@ export default async function setup(project: TestProject) {
+   project.provide("apiEnv", apiEnv);
+   project.provide("oidcIssuer", provider.issuer);
+   project.provide("oidcKey", oidcKey);
++  project.provide("enrollmentTtlSeconds", ENROLLMENT_TTL_SECONDS);
+ 
+   return async () => {
+     stopping = true;
+diff --git a/src/enrollments.ts b/src/enrollments.ts
+index f42be77..ef6e9b1 100644
+--- a/src/enrollments.ts
++++ b/src/enrollments.ts
+@@ -20,9 +20,30 @@ import { clientAddress, rateLimit } from "./rate-limit";
+  * the request.
+  */
+ 
+-const ENROLLMENT_TTL_MS = 15 * 60 * 1000;
+-// Approved enrollments get this long for the device to collect its token
+-const APPROVED_TTL_MS = 15 * 60 * 1000;
++const DEFAULT_TTL_SECONDS = 15 * 60;
++const MIN_TTL_SECONDS = 60;
++const MAX_TTL_SECONDS = 24 * 60 * 60;
++
++/**
++ * How long a pending enrollment lives, and how long an approved or rejected
++ * one stays for the device to collect the answer, from ENROLLMENT_TTL_SECONDS.
++ * A value that is not a whole number of seconds in the accepted range throws,
++ * so the API does not start with a lifetime other than the one that was asked
++ * for.
++ */
++export const enrollmentTtlSeconds = (value = process.env.ENROLLMENT_TTL_SECONDS) => {
++  if (value === undefined || value === "") return DEFAULT_TTL_SECONDS;
++  const seconds = /^\d+$/.test(value) ? Number(value) : NaN;
++  if (!(seconds >= MIN_TTL_SECONDS && seconds <= MAX_TTL_SECONDS)) {
++    throw new Error(
++      `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from ${MIN_TTL_SECONDS} to ${MAX_TTL_SECONDS}, got "${value}"`,
++    );
++  }
++  return seconds;
++};
++
++// Read once, when the module loads, so a bad value stops the API at startup
++const ENROLLMENT_TTL_SECONDS = enrollmentTtlSeconds();
+ const POLL_INTERVAL_SECONDS = 5;
+ const MAX_ENROLLMENTS_PER_DEVICE = 3;
+ 
+@@ -36,12 +57,24 @@ const MAX_SECRET_LENGTH = 256;
+ const MAX_NAME_LENGTH = 100;
+ // All rows, pending or decided, that have not expired
+ const MAX_LIVE_ENROLLMENTS = 10_000;
++// Requests to create an enrollment, per client address and lifetime
++const MAX_CREATES_PER_LIFETIME = 100;
+ 
+-export const createLimit = rateLimit({
++const createPerMinute = rateLimit({
+   windowMs: 60_000,
+   max: 10,
+   key: req => clientAddress(req),
+ });
++// With a long lifetime, the budget of a minute alone would let one address
++// fill MAX_LIVE_ENROLLMENTS, and every other device would be refused
++const createPerLifetime = rateLimit({
++  windowMs: ENROLLMENT_TTL_SECONDS * 1000,
++  max: MAX_CREATES_PER_LIFETIME,
++  key: req => clientAddress(req),
++});
++// A request the first budget refuses does not count toward the second
++export const createLimit: express.RequestHandler = (req, res, next) =>
++  createPerMinute(req, res, () => createPerLifetime(req, res, next));
+ export const pollLimit = rateLimit({
+   windowMs: 60_000,
+   max: 60,
+@@ -89,7 +122,7 @@ const isUniqueViolation = (e: unknown) =>
+ // row: columns are UTC timestamps, and clock_timestamp() moves while a
+ // statement waits on a lock, unlike now(), which is fixed at transaction start
+ const DB_NOW = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC')`;
+-const DB_EXPIRY = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC' + ${ENROLLMENT_TTL_MS / 1000} * interval '1 second')`;
++const DB_EXPIRY = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC' + ${ENROLLMENT_TTL_SECONDS} * interval '1 second')`;
+ 
+ type Enrollment = {
+   id: bigint;
+@@ -313,8 +346,7 @@ export const Claim = async (req: express.Request, res: express.Response) => {
+ 
+       await tx.$executeRaw`
+         UPDATE "DeviceEnrollment"
+-        SET "status" = 'approved',
+-            "expiresAt" = (clock_timestamp() AT TIME ZONE 'UTC' + ${APPROVED_TTL_MS / 1000} * interval '1 second')
++        SET "status" = 'approved', "expiresAt" = ${DB_EXPIRY}
+         WHERE "id" = ${enrollment.id}`;
+ 
+       await tx.device.create({
+@@ -351,8 +383,11 @@ export const Reject = async (req: express.Request, res: express.Response) => {
+     ? await prisma.$transaction(async tx => {
+         const enrollment = await lockLive(tx, Prisma.sql`"userCode" = ${code}`);
+         if (enrollment?.status !== "pending") return false;
++        // As for a claim: the device has a lifetime from now to collect the answer
+         await tx.$executeRaw`
+-          UPDATE "DeviceEnrollment" SET "status" = 'rejected' WHERE "id" = ${enrollment.id}`;
++          UPDATE "DeviceEnrollment"
++          SET "status" = 'rejected', "expiresAt" = ${DB_EXPIRY}
++          WHERE "id" = ${enrollment.id}`;
+         return true;
+       })
+     : false;
+diff --git a/src/index.ts b/src/index.ts
+index 0f04e15..48dcbd6 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -59,6 +59,7 @@ declare global {
+       ALLOWED_IDENTITIES?: string;
+       RELEASE_SYNC_TOKEN?: string;
+       ENROLLMENT_PENDING_LIST?: string;
++      ENROLLMENT_TTL_SECONDS?: string;
+     }
+   }
+ }
+diff --git a/test/enrollments.test.ts b/test/enrollments.test.ts
+index 8dfe620..bb6d9ee 100644
+--- a/test/enrollments.test.ts
++++ b/test/enrollments.test.ts
+@@ -13,9 +13,8 @@ vi.mock("../src/auth", () => ({
+   verifySession: async () => ({ sub: "enrollments-test-google-id" }),
+ }));
+ 
+-const { Claim, Create, List, Poll, Reject, Settings } = await import(
+-  "../src/enrollments"
+-);
++const { Claim, Create, List, Poll, Reject, Settings, createLimit, enrollmentTtlSeconds } =
++  await import("../src/enrollments");
+ const { Delete } = await import("../src/devices");
+ 
+ const GOOGLE_ID = "enrollments-test-google-id";
+@@ -146,7 +145,7 @@ describe("device enrollment", () => {
+   });
+ 
+   describe("POST /devices/enrollments", () => {
+-    it("answers 201 with a user code, an expiry in 15 minutes and the poll interval", async () => {
++    it("answers 201 with a user code, an expiry in 15 minutes by default and the poll interval", async () => {
+       const res = await create();
+ 
+       expect(res._status).toBe(201);
+@@ -803,6 +802,195 @@ describe("device enrollment", () => {
+       ]);
+     });
+   });
++  describe("ENROLLMENT_TTL_SECONDS", () => {
++    // The lifetime is read when the module loads, as at startup
++    const withLifetime = async (seconds: string) => {
++      vi.stubEnv("ENROLLMENT_TTL_SECONDS", seconds);
++      vi.resetModules();
++      return import("../src/enrollments");
++    };
++
++    afterEach(async () => {
++      // A module loaded again brought its own database client
++      const { prisma } = await import("../src/db");
++      await prisma.$disconnect();
++      vi.resetModules();
++    });
++
++    it("defaults to 900 seconds when it is not set or empty", () => {
++      expect(enrollmentTtlSeconds(undefined)).toBe(900);
++      expect(enrollmentTtlSeconds("")).toBe(900);
++    });
++
++    it("accepts 60 to 86400 seconds", () => {
++      expect(enrollmentTtlSeconds("60")).toBe(60);
++      expect(enrollmentTtlSeconds("3600")).toBe(3600);
++      expect(enrollmentTtlSeconds("86400")).toBe(86400);
++    });
++
++    it.each(["59", "86401", "0", "-900", "900.5", "9e2", "0x384", "15m", " 900", "true"])(
++      "refuses %j, naming the variable and the range",
++      value => {
++        expect(() => enrollmentTtlSeconds(value)).toThrow(
++          `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 86400, got "${value}"`,
++        );
++      },
++    );
++
++    it("stops the module from loading with a value out of range", async () => {
++      await expect(withLifetime("30")).rejects.toThrow(/ENROLLMENT_TTL_SECONDS must be/);
++    });
++
++    it.each([60, 86400])("gives a new enrollment %d seconds", async seconds => {
++      const enrollments = await withLifetime(String(seconds));
++
++      const res = await call(
++        enrollments.Create,
++        bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH }),
++      );
++
++      const expiresIn = new Date(res._json.expiresAt).getTime() - Date.now();
++      expect(expiresIn).toBeGreaterThan((seconds - 30) * 1000);
++      expect(expiresIn).toBeLessThanOrEqual(seconds * 1000);
++    });
++
++    it("reports the same expiry in the pending list", async () => {
++      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
++      const enrollments = await withLifetime("3600");
++      const created = await call(
++        enrollments.Create,
++        bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH }),
++      );
++
++      const res = await call(enrollments.List, sessionRequest(undefined));
++
++      const listed = res._json.find((e: any) => e.deviceId === DEVICE_ID);
++      expect(listed.expiresAt).toBe(created._json.expiresAt);
++    });
++
++    it("keeps an approved enrollment that long from the claim", async () => {
++      const enrollments = await withLifetime("3600");
++      const created = await call(
++        enrollments.Create,
++        bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH }),
++      );
++      // Claimed just before the code would have expired
++      await testPrisma.deviceEnrollment.updateMany({
++        where: { deviceId: DEVICE_ID },
++        data: { expiresAt: new Date(Date.now() + 30_000) },
++      });
++
++      await call(enrollments.Claim, sessionRequest({ userCode: created._json.userCode }));
++
++      const row = await testPrisma.deviceEnrollment.findFirstOrThrow({
++        where: { deviceId: DEVICE_ID },
++      });
++      expect(row.status).toBe("approved");
++      const expiresIn = row.expiresAt.getTime() - Date.now();
++      expect(expiresIn).toBeGreaterThan(3570 * 1000);
++      expect(expiresIn).toBeLessThanOrEqual(3600 * 1000);
++    });
++
++    it("keeps a rejected enrollment that long from the rejection", async () => {
++      const enrollments = await withLifetime("3600");
++      const created = await call(
++        enrollments.Create,
++        bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH }),
++      );
++      // Rejected just before the code would have expired
++      await testPrisma.deviceEnrollment.updateMany({
++        where: { deviceId: DEVICE_ID },
++        data: { expiresAt: new Date(Date.now() + 30_000) },
++      });
++
++      await call(enrollments.Reject, sessionRequest({ userCode: created._json.userCode }));
++
++      const row = await testPrisma.deviceEnrollment.findFirstOrThrow({
++        where: { deviceId: DEVICE_ID },
++      });
++      expect(row.status).toBe("rejected");
++      const expiresIn = row.expiresAt.getTime() - Date.now();
++      expect(expiresIn).toBeGreaterThan(3570 * 1000);
++      expect(expiresIn).toBeLessThanOrEqual(3600 * 1000);
++    });
++
++    describe("requests to create, per client address", () => {
++      const MINUTE = 60_000;
++      const from = (address: string) =>
++        ({ headers: {}, socket: { remoteAddress: address } }) as unknown as Request;
++      const response = () => ({ set: vi.fn() }) as unknown as Response & { set: any };
++
++      beforeEach(() => {
++        // Only the clock the limiter reads: the database hooks keep their timers
++        vi.useFakeTimers({ toFake: ["Date"] });
++      });
++
++      afterEach(() => {
++        vi.useRealTimers();
++      });
++
++      /** Ten requests a minute, the most the per-minute budget lets through. */
++      const send = (limit: typeof createLimit, address: string, count: number) => {
++        const next = vi.fn();
++        for (let sent = 0; sent < count; sent++) {
++          if (sent > 0 && sent % 10 === 0) vi.advanceTimersByTime(MINUTE);
++          limit(from(address), response(), next);
++        }
++        return next;
++      };
++
++      it("allows 100 per lifetime and refuses the next with Retry-After", () => {
++        const next = send(createLimit, "192.0.2.31", 100);
++        expect(next).toHaveBeenCalledTimes(100);
++
++        // A new minute, so only the budget of the lifetime can refuse
++        vi.advanceTimersByTime(MINUTE);
++        const res = response();
++        expect(() => createLimit(from("192.0.2.31"), res, next)).toThrow(
++          expect.objectContaining({ status: 429 }),
++        );
++        expect(next).toHaveBeenCalledTimes(100);
++        // 10 of the 15 minutes have passed
++        expect(res.set).toHaveBeenCalledWith("Retry-After", "300");
++
++        // Another address has a budget of its own
++        expect(() => createLimit(from("192.0.2.32"), response(), next)).not.toThrow();
++
++        // And the first one again when the lifetime is over
++        vi.advanceTimersByTime(5 * MINUTE);
++        expect(() => createLimit(from("192.0.2.31"), response(), next)).not.toThrow();
++      });
++
++      it("counts over the configured lifetime", async () => {
++        const enrollments = await withLifetime("3600");
++        const next = send(enrollments.createLimit, "192.0.2.33", 100);
++        expect(next).toHaveBeenCalledTimes(100);
++
++        // Past the default lifetime, and still inside the configured one
++        vi.advanceTimersByTime(20 * MINUTE);
++        expect(() =>
++          enrollments.createLimit(from("192.0.2.33"), response(), next),
++        ).toThrow(expect.objectContaining({ status: 429 }));
++
++        vi.advanceTimersByTime(31 * MINUTE);
++        expect(() =>
++          enrollments.createLimit(from("192.0.2.33"), response(), next),
++        ).not.toThrow();
++      });
++
++      it("keeps the limit of 10 a minute", () => {
++        const next = send(createLimit, "192.0.2.34", 10);
++        expect(next).toHaveBeenCalledTimes(10);
++
++        const res = response();
++        expect(() => createLimit(from("192.0.2.34"), res, next)).toThrow(
++          expect.objectContaining({ status: 429 }),
++        );
++        expect(res.set).toHaveBeenCalledWith("Retry-After", "60");
++      });
++    });
++  });
++
+   describe("removing a device", () => {
+     const deleteRequest = (headers: Record<string, string> = {}): Request =>
+       ({
+-- 
+2.53.0
+

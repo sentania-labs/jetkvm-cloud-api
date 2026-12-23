@@ -76,6 +76,19 @@ behind a reverse proxy set `REAL_IP_HEADER` as the README says.
 - It needs PR 108, whose login provider it uses. It does not need 0001: the two
   touch different files and apply in either order.
 
+`0003-feat-devices-make-the-enrollment-lifetime-configurable.patch` makes the
+15 minutes of 0002 a setting.
+
+- `ENROLLMENT_TTL_SECONDS` is how long a code can be claimed, and how long the
+  device then has to collect its token or learn that it was rejected, counted
+  from the claim or the rejection. A whole number of seconds from 60 to 86400,
+  900 when unset or empty; with any other value the server does not start and
+  says why.
+- A client address can ask for an enrollment 100 times per lifetime, on top of
+  the 10 times a minute of 0002, so a long lifetime does not let one address
+  use up every enrollment.
+- It needs 0002, whose code it changes.
+
 To check a patch against a new `dev` or new PR heads, run
 `bash .github/selfhost/merge-prs.sh /tmp/inputs.txt` in a clean throwaway clone
 of the fork: it leaves the merged and patched tree checked out. To change the
@@ -83,7 +96,9 @@ patch, fix it there and write it again with `git format-patch -1`.
 
 To drop one (upstream does the same, or you no longer want it): delete its file.
 Without 0001, upstream ignores `UI_DEFAULT_VERSION`; without 0002, the
-`/devices/enrollments` routes are gone and the migration is not applied.
+`/devices/enrollments` routes are gone and the migration is not applied;
+without 0003, enrollments live 15 minutes whatever `ENROLLMENT_TTL_SECONDS`
+says. A patch that another needs goes only together with that other one.
 
 ## Retiring it
 
