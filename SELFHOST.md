@@ -60,13 +60,30 @@ is none, and the kvm fork publishes only prereleases. With the patch:
   prerelease. A new server with an empty `UI_DOWNLOAD_DIR` has neither until a
   `/v/<version>/` address is opened, so set it.
 
+`0002-feat-devices-enroll-a-device-with-a-user-code.patch` lets a device with
+no browser ask to be enrolled. It posts the hash of a secret and shows the user
+code it gets back; a signed-in user claims the code in the web app, which adds
+the device to their account; the device polls with its secret and collects its
+token, client ID, OIDC issuer and owner identity. The routes are under
+`/devices/enrollments`, and the README the patch changes describes them.
+Enrollments live in a new table (a migration comes with the patch) and expire
+after 15 minutes. The unauthenticated routes are limited per client address, so
+behind a reverse proxy set `REAL_IP_HEADER` as the README says.
+
+- `ENROLLMENT_PENDING_LIST=true` lets every signed-in user list the pending
+  enrollments with `GET /devices/enrollments`. It is off unless set; turn it on
+  only where every user is trusted.
+- It needs PR 108, whose login provider it uses. It does not need 0001: the two
+  touch different files and apply in either order.
+
 To check a patch against a new `dev` or new PR heads, run
 `bash .github/selfhost/merge-prs.sh /tmp/inputs.txt` in a clean throwaway clone
 of the fork: it leaves the merged and patched tree checked out. To change the
 patch, fix it there and write it again with `git format-patch -1`.
 
-To drop it (upstream does the same, or you no longer want it): delete the file.
-Upstream then ignores `UI_DEFAULT_VERSION`.
+To drop one (upstream does the same, or you no longer want it): delete its file.
+Without 0001, upstream ignores `UI_DEFAULT_VERSION`; without 0002, the
+`/devices/enrollments` routes are gone and the migration is not applied.
 
 ## Retiring it
 
