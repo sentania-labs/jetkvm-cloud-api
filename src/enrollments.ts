@@ -55,6 +55,11 @@ const USER_CODE_ATTEMPTS = 5;
 const MAX_DEVICE_ID_LENGTH = 128;
 const MAX_SECRET_LENGTH = 256;
 const MAX_NAME_LENGTH = 100;
+// The image as it is stored. Base64 in the request makes it a third longer,
+// which still fits the 100 kB that express.json() takes by default.
+const MAX_SCREEN_BYTES = 64 * 1024;
+const MAX_SCREEN_BASE64_LENGTH = Math.ceil(MAX_SCREEN_BYTES / 3) * 4;
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 // All rows, pending or decided, that have not expired
 const MAX_LIVE_ENROLLMENTS = 10_000;
 // Requests to create an enrollment, per client address and lifetime
@@ -80,7 +85,8 @@ export const pollLimit = rateLimit({
   max: 60,
   key: req => clientAddress(req),
 });
-// Guessing a code means calling claim or reject, so they share one budget
+// Guessing a code means calling claim, reject, lookup or screen, so they share
+// one budget
 export const userLimit = rateLimit({
   windowMs: 60_000,
   max: 10,
@@ -104,13 +110,37 @@ const generateUserCode = () => {
 const formatUserCode = (code: string) => `${code.slice(0, 4)}-${code.slice(4)}`;
 
 /** Case and dashes do not matter. Null when the input cannot be a user code. */
-const normalizeUserCode = (input: unknown) => {
+const normalizeUserCode = (input: unknown, where: "body" | "query" = "body") => {
   if (typeof input !== "string")
-    throw new UnprocessableEntityError("Missing userCode in body");
+    throw new UnprocessableEntityError(`Missing userCode in ${where}`);
   const code = input.replace(/-/g, "").toUpperCase();
   return new RegExp(`^[${USER_CODE_ALPHABET}]{${USER_CODE_LENGTH}}$`).test(code)
     ? code
     : null;
+};
+
+/**
+ * The image a device sent with its request: standard base64 of a JPEG of at
+ * most 64 KiB. Null when it sent none.
+ */
+const decodeScreen = (input: unknown) => {
+  if (input === undefined) return null;
+  if (
+    typeof input !== "string" ||
+    input.length > MAX_SCREEN_BASE64_LENGTH ||
+    input.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(input)
+  ) {
+    throw new UnprocessableEntityError("Invalid screen in body");
+  }
+  const screen = Buffer.from(input, "base64");
+  if (
+    screen.length > MAX_SCREEN_BYTES ||
+    !screen.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC)
+  ) {
+    throw new UnprocessableEntityError("Invalid screen in body");
+  }
+  return screen;
 };
 
 // Raw queries report a unique violation as P2010 with the Postgres code inside
@@ -132,7 +162,13 @@ type Enrollment = {
   status: string;
   createdAt: Date;
   expiresAt: Date;
+  hasScreen: boolean;
 };
+
+// Everything but the image, which is read only where it is served
+const COLUMNS = Prisma.sql`
+  "id", "deviceId", "userCode", "secretHash", "status", "createdAt", "expiresAt",
+  "screen" IS NOT NULL AS "hasScreen"`;
 
 const deleteExpired = (db: Prisma.TransactionClient | typeof prisma = prisma) =>
   db.$executeRaw`DELETE FROM "DeviceEnrollment" WHERE "expiresAt" <= ${DB_NOW}`;
@@ -148,13 +184,13 @@ const lockLive = async (tx: Prisma.TransactionClient, where: Prisma.Sql) => {
     SELECT "id" FROM "DeviceEnrollment" WHERE ${where} FOR UPDATE`;
   if (!locked) return undefined;
   const [row] = await tx.$queryRaw<Enrollment[]>`
-    SELECT * FROM "DeviceEnrollment"
+    SELECT ${COLUMNS} FROM "DeviceEnrollment"
     WHERE "id" = ${locked.id} AND "expiresAt" > ${DB_NOW}`;
   return row;
 };
 
 export const Create = async (req: express.Request, res: express.Response) => {
-  const { deviceId, secretHash } = (req.body ?? {}) as Record<string, unknown>;
+  const { deviceId, secretHash, screen } = (req.body ?? {}) as Record<string, unknown>;
   if (
     typeof deviceId !== "string" ||
     !deviceId ||
@@ -165,6 +201,7 @@ export const Create = async (req: express.Request, res: express.Response) => {
   if (typeof secretHash !== "string" || !/^[0-9a-f]{64}$/.test(secretHash)) {
     throw new UnprocessableEntityError("Invalid secretHash in body");
   }
+  const image = decodeScreen(screen);
 
   await deleteExpired();
 
@@ -187,7 +224,7 @@ export const Create = async (req: express.Request, res: express.Response) => {
           DELETE FROM "DeviceEnrollment"
           WHERE "deviceId" = ${deviceId} AND "expiresAt" <= ${DB_NOW}`;
         const existing = await tx.$queryRaw<Enrollment[]>`
-          SELECT * FROM "DeviceEnrollment"
+          SELECT ${COLUMNS} FROM "DeviceEnrollment"
           WHERE "deviceId" = ${deviceId} AND "expiresAt" > ${DB_NOW}`;
         const same = existing.find(e => e.secretHash === secretHash);
         if (same) {
@@ -207,9 +244,10 @@ export const Create = async (req: express.Request, res: express.Response) => {
         }
 
         const [created] = await tx.$queryRaw<Enrollment[]>`
-          INSERT INTO "DeviceEnrollment" ("deviceId", "secretHash", "userCode", "expiresAt")
-          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY})
-          RETURNING *`;
+          INSERT INTO "DeviceEnrollment"
+            ("deviceId", "secretHash", "userCode", "expiresAt", "screen")
+          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY}, ${image})
+          RETURNING ${COLUMNS}`;
         return created;
       });
 
@@ -243,7 +281,10 @@ export const Poll = async (req: express.Request, res: express.Response) => {
   const notFound = () => new NotFoundError("Enrollment not found");
 
   const secretHash = hashSecret(secret);
-  const candidates = await prisma.deviceEnrollment.findMany({ where: { deviceId } });
+  const candidates = await prisma.deviceEnrollment.findMany({
+    where: { deviceId },
+    select: { id: true, secretHash: true },
+  });
   const match = candidates.reduce<(typeof candidates)[number] | undefined>(
     (found, c) => (hashMatches(c.secretHash, secretHash) ? c : found),
     undefined,
@@ -319,6 +360,14 @@ export const Claim = async (req: express.Request, res: express.Response) => {
   let claimed: { deviceId: string; name: string | null } | "adopted" | null;
   try {
     claimed = await prisma.$transaction(async tx => {
+      // One claim at a time per device, under the lock its requests take: the
+      // claim that wins removes the device's other enrollments, and two claims
+      // of two of its codes would otherwise wait for each other's row
+      const [found] = await tx.$queryRaw<{ deviceId: string }[]>`
+        SELECT "deviceId" FROM "DeviceEnrollment" WHERE "userCode" = ${code}`;
+      if (!found) return null;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${found.deviceId}, 0))`;
+
       // Of two claims of one code, the second waits on the row here and then
       // finds what the first did. A code that expires meanwhile is not found.
       const enrollment = await lockLive(tx, Prisma.sql`"userCode" = ${code}`);
@@ -346,8 +395,13 @@ export const Claim = async (req: express.Request, res: express.Response) => {
 
       await tx.$executeRaw`
         UPDATE "DeviceEnrollment"
-        SET "status" = 'approved', "expiresAt" = ${DB_EXPIRY}
+        SET "status" = 'approved', "expiresAt" = ${DB_EXPIRY}, "screen" = NULL
         WHERE "id" = ${enrollment.id}`;
+      // The device's other codes are moot now, and what they show is not for
+      // anyone but its owner
+      await tx.$executeRaw`
+        DELETE FROM "DeviceEnrollment"
+        WHERE "deviceId" = ${enrollment.deviceId} AND "id" <> ${enrollment.id}`;
 
       await tx.device.create({
         data: {
@@ -386,7 +440,7 @@ export const Reject = async (req: express.Request, res: express.Response) => {
         // As for a claim: the device has a lifetime from now to collect the answer
         await tx.$executeRaw`
           UPDATE "DeviceEnrollment"
-          SET "status" = 'rejected', "expiresAt" = ${DB_EXPIRY}
+          SET "status" = 'rejected', "screen" = NULL, "expiresAt" = ${DB_EXPIRY}
           WHERE "id" = ${enrollment.id}`;
         return true;
       })
@@ -394,6 +448,62 @@ export const Reject = async (req: express.Request, res: express.Response) => {
   if (!rejected) throw new NotFoundError("Enrollment not found");
 
   return res.status(204).send();
+};
+
+// A device adopted the other way keeps its pending codes until they expire or
+// are claimed. They can no longer be claimed, so they show nothing either.
+const NOT_ADOPTED = Prisma.sql`NOT EXISTS (
+  SELECT 1 FROM "Device" WHERE "Device"."id" = "DeviceEnrollment"."deviceId")`;
+
+/**
+ * The pending, unexpired enrollment a user code stands for, if there is one
+ * and its device has not been adopted.
+ */
+const findPending = async (code: string | null) => {
+  await deleteExpired();
+  if (!code) return undefined;
+  const [enrollment] = await prisma.$queryRaw<Enrollment[]>`
+    SELECT ${COLUMNS} FROM "DeviceEnrollment"
+    WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
+      AND ${NOT_ADOPTED}`;
+  return enrollment;
+};
+
+/** What a code stands for, so a user can look before claiming it. Claims nothing. */
+export const Lookup = async (req: express.Request, res: express.Response) => {
+  const enrollment = await findPending(normalizeUserCode(req.query?.userCode, "query"));
+  if (!enrollment) throw new NotFoundError("Enrollment not found");
+
+  return res.json({
+    deviceId: enrollment.deviceId,
+    createdAt: enrollment.createdAt.toISOString(),
+    expiresAt: enrollment.expiresAt.toISOString(),
+    hasScreen: enrollment.hasScreen,
+  });
+};
+
+export const Screen = async (req: express.Request, res: express.Response) => {
+  const code = normalizeUserCode(req.query?.userCode, "query");
+
+  await deleteExpired();
+  const [enrollment] = code
+    ? await prisma.$queryRaw<{ screen: Uint8Array }[]>`
+        SELECT "screen" FROM "DeviceEnrollment"
+        WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
+          AND "screen" IS NOT NULL AND ${NOT_ADOPTED}`
+    : [];
+  // No such code and a code without an image answer the same
+  if (!enrollment) throw new NotFoundError("Enrollment not found");
+
+  // The bytes came from a device nobody has vouched for yet: they are only
+  // ever an image, shown in place and never kept by a cache
+  res.set({
+    "Content-Type": "image/jpeg",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Disposition": "inline",
+  });
+  return res.send(Buffer.from(enrollment.screen));
 };
 
 // Listing every pending enrollment shows its device id and code to any
@@ -410,7 +520,7 @@ export const List = async (req: express.Request, res: express.Response) => {
   // Every pending enrollment: the table is capped, so the list is bounded
   await deleteExpired();
   const enrollments = await prisma.$queryRaw<Enrollment[]>`
-    SELECT * FROM "DeviceEnrollment"
+    SELECT ${COLUMNS} FROM "DeviceEnrollment"
     WHERE "status" = 'pending' AND "expiresAt" > ${DB_NOW}
     ORDER BY "createdAt" DESC`;
 
@@ -420,6 +530,7 @@ export const List = async (req: express.Request, res: express.Response) => {
       userCode: formatUserCode(e.userCode),
       createdAt: e.createdAt.toISOString(),
       expiresAt: e.expiresAt.toISOString(),
+      hasScreen: e.hasScreen,
     })),
   );
 };

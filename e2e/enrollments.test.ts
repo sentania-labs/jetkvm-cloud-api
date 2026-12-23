@@ -1,5 +1,13 @@
 import { afterAll, beforeEach, describe, expect, inject, it } from "vitest";
-import { api, db, ownApiEnv, sha256 } from "./helpers";
+import {
+  api,
+  db,
+  ownApiEnv,
+  sessionCookie,
+  sha256,
+  signIn,
+  unsignedIdToken,
+} from "./helpers";
 import { spawnApi } from "./support";
 
 // The APIs that a test starts to see them stop, should one start after all
@@ -10,6 +18,7 @@ beforeEach(async () => {
   await db.deviceEnrollment.deleteMany({
     where: { deviceId: { startsWith: "e2e-enroll-" } },
   });
+  await db.user.deleteMany({ where: { googleId: { startsWith: "e2e-enroll-" } } });
 });
 
 function post(path: string, body: object, address = "192.0.2.10") {
@@ -76,6 +85,39 @@ describe("device enrollment", () => {
     },
   );
 
+  it("stores the screen image a device sends, up to 64 KiB", async () => {
+    const image = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      Buffer.alloc(64 * 1024 - 4, 7),
+    ]);
+
+    const created = await post("/devices/enrollments", {
+      deviceId: "e2e-enroll-5",
+      secretHash: sha256(Buffer.from("secret-5")),
+      screen: image.toString("base64"),
+    });
+
+    expect(created.status).toBe(201);
+    const row = await db.deviceEnrollment.findFirstOrThrow({
+      where: { deviceId: "e2e-enroll-5" },
+    });
+    expect(Buffer.from(row.screen!).equals(image)).toBe(true);
+  });
+
+  it.each([
+    ["larger than 64 KiB", Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(64 * 1024)])],
+    ["not a JPEG", Buffer.from("<html><script>alert(1)</script></html>")],
+  ])("answers 422 for a screen image that is %s", async (_label, image) => {
+    const created = await post("/devices/enrollments", {
+      deviceId: "e2e-enroll-6",
+      secretHash: sha256(Buffer.from("secret-6")),
+      screen: image.toString("base64"),
+    });
+
+    expect(created.status).toBe(422);
+    expect(await db.deviceEnrollment.count({ where: { deviceId: "e2e-enroll-6" } })).toBe(0);
+  });
+
   it("answers 422 for a malformed request", async () => {
     const response = await post("/devices/enrollments", { deviceId: "e2e-enroll-2" });
     expect(response.status).toBe(422);
@@ -85,11 +127,41 @@ describe("device enrollment", () => {
     for (const [method, path] of [
       ["GET", "/devices/enrollments"],
       ["GET", "/devices/enrollments/settings"],
+      ["GET", "/devices/enrollments/lookup?userCode=BCDF-GHJK"],
+      ["GET", "/devices/enrollments/screen?userCode=BCDF-GHJK"],
       ["POST", "/devices/enrollments/claim"],
       ["POST", "/devices/enrollments/reject"],
     ]) {
       expect((await api(path, { method })).status, `${method} ${path}`).toBe(401);
     }
+  });
+
+  it("answers lookup and screen for a session of the login provider, and for no other", async () => {
+    const image = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(60, 7)]);
+    const created = await post("/devices/enrollments", {
+      deviceId: "e2e-enroll-7",
+      secretHash: sha256(Buffer.from("secret-7")),
+      screen: image.toString("base64"),
+    });
+    const { userCode } = await created.json();
+    const get = (path: string, cookie: string) =>
+      api(`/devices/enrollments/${path}?userCode=${userCode}`, { headers: { cookie } });
+
+    // A session whose ID token the provider did not sign
+    const forged = sessionCookie({ id_token: unsignedIdToken({ sub: "e2e-enroll-user" }) });
+    expect((await get("lookup", forged)).status).toBe(401);
+    expect((await get("screen", forged)).status).toBe(401);
+
+    const { cookie } = await signIn({ sub: "e2e-enroll-user", email: "enroll@e2e.test" });
+
+    const lookup = await get("lookup", cookie);
+    expect(lookup.status).toBe(200);
+    expect(await lookup.json()).toMatchObject({ deviceId: "e2e-enroll-7", hasScreen: true });
+
+    const screen = await get("screen", cookie);
+    expect(screen.status).toBe(200);
+    expect(screen.headers.get("content-type")).toBe("image/jpeg");
+    expect(Buffer.from(await screen.arrayBuffer()).equals(image)).toBe(true);
   });
 
   it("limits requests per client address, as the proxy reports it", async () => {

@@ -158,6 +158,8 @@ app.post("/devices/enrollments", Enrollments.createLimit, Enrollments.Create);
 app.post("/devices/enrollments/poll", Enrollments.pollLimit, Enrollments.Poll);
 app.post("/devices/enrollments/claim", authenticated, Enrollments.userLimit, Enrollments.Claim);
 app.post("/devices/enrollments/reject", authenticated, Enrollments.userLimit, Enrollments.Reject);
+app.get("/devices/enrollments/lookup", authenticated, Enrollments.userLimit, Enrollments.Lookup);
+app.get("/devices/enrollments/screen", authenticated, Enrollments.userLimit, Enrollments.Screen);
 app.get("/devices/enrollments/settings", authenticated, Enrollments.Settings);
 app.get("/devices/enrollments", authenticated, Enrollments.List);
 app.get("/devices/:id", authenticated, Devices.Retrieve);
@@ -246,7 +248,9 @@ app.use(
       ...(isProduction ? {} : { stack: err.stack }),
     };
 
-    console.error(err);
+    // body-parser attaches the request body to its errors, and the message of
+    // a JSON syntax error quotes a piece of it: neither goes to the log
+    console.error("body" in err ? `${err.name}: ${(err as { type?: string }).type}` : err);
 
     res.status(statusCode).json(payload);
   },
