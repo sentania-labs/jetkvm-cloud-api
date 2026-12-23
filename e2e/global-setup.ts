@@ -37,6 +37,8 @@ const DATABASE_URL =
 const S3_ENDPOINT = process.env.E2E_S3_ENDPOINT ?? "http://127.0.0.1:8333";
 const BUCKET = "jetkvm-e2e";
 const APP_ORIGIN = "https://app.e2e.test";
+// Not the default, so the tests see that the API reads it
+const ENROLLMENT_TTL_SECONDS = 1200;
 
 declare module "vitest" {
   export interface ProvidedContext {
@@ -54,6 +56,7 @@ declare module "vitest" {
     oidcIssuer: string;
     /** The private key the test provider signs ID tokens with. */
     oidcKey: JWK;
+    enrollmentTtlSeconds: number;
   }
 }
 
@@ -173,6 +176,7 @@ export default async function setup(project: TestProject) {
     REAL_IP_HEADER: "x-real-ip",
     ICE_SERVERS: iceServer,
     RELEASE_SYNC_TOKEN: syncToken,
+    ENROLLMENT_TTL_SECONDS: String(ENROLLMENT_TTL_SECONDS),
   };
   const { url: apiUrl, server, log } = await startApi(apiEnv).catch(async error => {
     await provider.close();
@@ -208,6 +212,7 @@ export default async function setup(project: TestProject) {
   project.provide("apiEnv", apiEnv);
   project.provide("oidcIssuer", provider.issuer);
   project.provide("oidcKey", oidcKey);
+  project.provide("enrollmentTtlSeconds", ENROLLMENT_TTL_SECONDS);
 
   return async () => {
     stopping = true;

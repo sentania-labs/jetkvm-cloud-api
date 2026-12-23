@@ -86,10 +86,12 @@ A device with no browser can ask to be enrolled. It shows a short user code, a s
 | `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`. |
 | `GET /devices/enrollments` | session | The pending enrollments, `{ deviceId, userCode, createdAt, expiresAt }` each. `404` unless `ENROLLMENT_PENDING_LIST=true`. |
 
-Enrollments expire after 15 minutes (an approved or rejected one is kept until then, and removed with its device when the device is deleted). Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim and reject per user, with `429`.
+Enrollments expire after 15 minutes by default (an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim and reject per user, with `429`. A client address can ask for an enrollment 10 times a minute and 100 times per enrollment lifetime (15 minutes by default), so one address cannot fill the 10000 live enrollments on its own.
 
 - The address is the one named by `REAL_IP_HEADER`, as for the device WebSocket. Behind a reverse proxy, set it to a header the proxy sets itself and overwrites on every request; without it every client shares the proxy's address and one budget, and a header the client can set makes the limit meaningless.
 - The limits are per process. The counts are kept in memory (up to 10000 keys per limiter), so with several instances each one limits on its own, and a restart clears them.
+
+`ENROLLMENT_TTL_SECONDS` sets that lifetime: how long a code can be claimed, and how long the device then has to collect its credential or learn that it was rejected. It takes a whole number of seconds from 60 to 86400 (24 hours) and defaults to 900; unset or empty means the default, and with any other value the API does not start. `expiresAt` in the answers follows it, and so does the window of the 100 requests per client address.
 
 `ENROLLMENT_PENDING_LIST` is off by default. When it is on, every signed-in user can see the device id and code of every pending enrollment, so turn it on only where every user is trusted, such as a self-hosted install.
 

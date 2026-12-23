@@ -1,5 +1,10 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { api, db, sha256 } from "./helpers";
+import { afterAll, beforeEach, describe, expect, inject, it } from "vitest";
+import { api, db, ownApiEnv, sha256 } from "./helpers";
+import { spawnApi } from "./support";
+
+// The APIs that a test starts to see them stop, should one start after all
+const started: { server: { kill(): void } }[] = [];
+afterAll(() => started.forEach(own => own.server.kill()));
 
 beforeEach(async () => {
   await db.deviceEnrollment.deleteMany({
@@ -42,6 +47,34 @@ describe("device enrollment", () => {
     });
     expect(wrong.status).toBe(404);
   });
+
+  it("gives an enrollment the lifetime set in ENROLLMENT_TTL_SECONDS", async () => {
+    const seconds = inject("enrollmentTtlSeconds");
+
+    const created = await post("/devices/enrollments", {
+      deviceId: "e2e-enroll-4",
+      secretHash: sha256(Buffer.from("secret-4")),
+    });
+
+    const { expiresAt } = await created.json();
+    const expiresIn = new Date(expiresAt).getTime() - Date.now();
+    expect(expiresIn).toBeGreaterThan((seconds - 30) * 1000);
+    expect(expiresIn).toBeLessThanOrEqual(seconds * 1000 + 1000);
+  });
+
+  it.each(["59", "86401", "15m"])(
+    "does not start with ENROLLMENT_TTL_SECONDS=%s",
+    async value => {
+      // An API of its own, with the run's settings and this lifetime
+      const own = await spawnApi(ownApiEnv({ ENROLLMENT_TTL_SECONDS: value }));
+      started.push(own);
+
+      expect(await own.exited).toBe(1);
+      expect(own.output()).toContain(
+        `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 86400, got "${value}"`,
+      );
+    },
+  );
 
   it("answers 422 for a malformed request", async () => {
     const response = await post("/devices/enrollments", { deviceId: "e2e-enroll-2" });
