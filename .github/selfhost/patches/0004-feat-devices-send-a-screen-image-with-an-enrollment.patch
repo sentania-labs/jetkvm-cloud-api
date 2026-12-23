@@ -1,0 +1,1204 @@
+From f26f8d34ffaa7f0f13e9f4417fc0bc2023df9337 Mon Sep 17 00:00:00 2001
+From: sentania <scottb@sentania.net>
+Date: Wed, 23 Dec 2026 16:17:48 -0600
+Subject: [PATCH] feat(devices): let a device send a screen image with its
+ enrollment
+
+A device may send a still image of the screen of the computer it is
+plugged into, so the user can tell which device a code belongs to before
+claiming it. POST /devices/enrollments takes it as `screen`: standard
+base64 of a JPEG of at most 64 KiB, or the request is refused with 422.
+That fits the JSON body limit as it is, so the limit is not raised.
+
+GET /devices/enrollments/lookup answers what a pending code stands for
+without claiming it, and GET /devices/enrollments/screen serves the image
+with Cache-Control: no-store, X-Content-Type-Options: nosniff and
+Content-Disposition: inline. Both need a session and count toward the
+budget claim and reject share per user. The pending list says for each
+row whether it has an image.
+
+The image is stored in a new column of the enrollment, served only while
+the code is pending, dropped when the code is claimed or rejected, and
+deleted with the enrollment. Queries name their columns now, so the image
+is read only where it is served.
+
+A claim removes the device's other enrollments, under the lock that the
+device's requests take, and lookup and screen answer 404 for a code whose
+device has been adopted, so a second code shows nothing of a device that
+has an owner.
+
+The error handler no longer logs the errors of the body parser as they
+are: they carry the request body, and the message of a JSON syntax error
+quotes a piece of it, so a malformed request would leave its image in the
+log. It logs their name and type.
+---
+ README.md                                     |  14 +-
+ e2e/enrollments.test.ts                       |  74 +++-
+ .../migration.sql                             |   2 +
+ prisma/schema.prisma                          |   1 +
+ src/enrollments.ts                            | 137 ++++++-
+ src/index.ts                                  |   6 +-
+ test/enrollment-routes.test.ts                | 269 +++++++++++++
+ test/enrollments.test.ts                      | 360 +++++++++++++++++-
+ 8 files changed, 838 insertions(+), 25 deletions(-)
+ create mode 100644 prisma/migrations/20261223130000_add_enrollment_screen/migration.sql
+ create mode 100644 test/enrollment-routes.test.ts
+
+diff --git a/README.md b/README.md
+index 8e66b53..18350a1 100644
+--- a/README.md
++++ b/README.md
+@@ -79,21 +79,25 @@ A device with no browser can ask to be enrolled. It shows a short user code, a s
+ 
+ | Route | Auth | |
+ | --- | --- | --- |
+-| `POST /devices/enrollments` | none | Body `{ deviceId, secretHash }`, the hash being the hex SHA-256 of the device's secret. Answers `201 { userCode, expiresAt, interval }`; `409` if the device exists, `422` for a malformed body, `429` past 3 pending enrollments for the device or 10000 live enrollments in all. |
++| `POST /devices/enrollments` | none | Body `{ deviceId, secretHash, screen? }`, the hash being the hex SHA-256 of the device's secret and `screen` a base64 JPEG of at most 64 KiB. Answers `201 { userCode, expiresAt, interval }`; `409` if the device exists, `422` for a malformed body, `429` past 3 pending enrollments for the device or 10000 live enrollments in all. |
+ | `POST /devices/enrollments/poll` | none | Body `{ deviceId, secret }`. Answers `{ status: "pending" }`, then `{ status: "approved", secretToken, googleClientId, oidcIssuer, googleIdentity }` or `{ status: "rejected" }`. `googleClientId` and `oidcIssuer` are those of the cloud's login provider, as `POST /devices/token` answers them, and `googleIdentity` is `<googleClientId>:<googleId of the claiming user>`, the device's owner identity. The provider is discovered before the token is created, so an unreachable provider answers an error and loses nothing. The token is created on the first approved poll, and every later poll with the secret gets the same answer until the enrollment expires, so a device that lost the response can ask again. `404` for an unknown or expired enrollment or a wrong secret. |
+-| `POST /devices/enrollments/claim` | session | Body `{ userCode, name? }`. Adds the device to the caller's account and answers `{ deviceId, name }`; the same user repeating the claim gets the same answer. `404` for an unknown or expired code, or one another user already claimed; `409` if the device is adopted. |
++| `POST /devices/enrollments/claim` | session | Body `{ userCode, name? }`. Adds the device to the caller's account, removes the device's other enrollments and answers `{ deviceId, name }`; the same user repeating the claim gets the same answer. `404` for an unknown or expired code, or one another user already claimed; `409` if the device is adopted. |
+ | `POST /devices/enrollments/reject` | session | Body `{ userCode }`. Answers `204`; `404` as for claim. |
++| `GET /devices/enrollments/lookup?userCode=` | session | What a pending code stands for, `{ deviceId, createdAt, expiresAt, hasScreen }`, without claiming it. `404` as for claim, and when the device has been adopted meanwhile. |
++| `GET /devices/enrollments/screen?userCode=` | session | The screen image of a pending code, as `image/jpeg`. `404` as for lookup, and when the enrollment has no image. |
+ | `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`. |
+-| `GET /devices/enrollments` | session | The pending enrollments, `{ deviceId, userCode, createdAt, expiresAt }` each. `404` unless `ENROLLMENT_PENDING_LIST=true`. |
++| `GET /devices/enrollments` | session | The pending enrollments, `{ deviceId, userCode, createdAt, expiresAt, hasScreen }` each. `404` unless `ENROLLMENT_PENDING_LIST=true`. |
+ 
+-Enrollments expire after 15 minutes by default (an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim and reject per user, with `429`. A client address can ask for an enrollment 10 times a minute and 100 times per enrollment lifetime (15 minutes by default), so one address cannot fill the 10000 live enrollments on its own.
++Enrollments expire after 15 minutes by default (an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim, reject, lookup and screen together per user, with `429`. A client address can ask for an enrollment 10 times a minute and 100 times per enrollment lifetime (15 minutes by default), so one address cannot fill the 10000 live enrollments on its own.
+ 
+ - The address is the one named by `REAL_IP_HEADER`, as for the device WebSocket. Behind a reverse proxy, set it to a header the proxy sets itself and overwrites on every request; without it every client shares the proxy's address and one budget, and a header the client can set makes the limit meaningless.
+ - The limits are per process. The counts are kept in memory (up to 10000 keys per limiter), so with several instances each one limits on its own, and a restart clears them.
+ 
+ `ENROLLMENT_TTL_SECONDS` sets that lifetime: how long a code can be claimed, and how long the device then has to collect its credential or learn that it was rejected. It takes a whole number of seconds from 60 to 86400 (24 hours) and defaults to 900; unset or empty means the default, and with any other value the API does not start. `expiresAt` in the answers follows it, and so does the window of the 100 requests per client address.
+ 
+-`ENROLLMENT_PENDING_LIST` is off by default. When it is on, every signed-in user can see the device id and code of every pending enrollment, so turn it on only where every user is trusted, such as a self-hosted install.
++A device may send `screen`, a still image of the screen of the computer it is plugged into, so the user can tell which device a code belongs to before claiming it. It must be standard base64 of a JPEG of at most 64 KiB, or the request is refused with `422`. The image is stored with the enrollment, served only while the code is pending and the device is not adopted, dropped when the code is claimed or rejected, and deleted with the enrollment; a claim deletes the device's other enrollments, so their images go with them. A request body that cannot be parsed is not written to the log, with or without an image in it. Repeating a request with the same secret hash keeps the image of the first. The largest image fits the 100 kB that the JSON body parser takes, and a larger body is refused by the parser before the image is looked at. If every one of the 10000 live enrollments carries an image, they take up to 640 MiB in the database. The count is read before the new row is written, so requests that arrive at the same moment can pass 10000 by as many as are in flight, and no further. The image comes from a device nobody has vouched for yet, so it is served with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Content-Disposition: inline`; a web app on another origin has to fetch it with credentials, since an `<img>` pointing at the API is refused by the `Cross-Origin-Resource-Policy` the API sends.
++
++`ENROLLMENT_PENDING_LIST` is off by default. When it is on, every signed-in user can see the device id, the code and, through the code, the screen image of every pending enrollment, so turn it on only where every user is trusted, such as a self-hosted install.
+ 
+ ## Self-Hosting
+ 
+diff --git a/e2e/enrollments.test.ts b/e2e/enrollments.test.ts
+index edb5659..d490365 100644
+--- a/e2e/enrollments.test.ts
++++ b/e2e/enrollments.test.ts
+@@ -1,5 +1,13 @@
+ import { afterAll, beforeEach, describe, expect, inject, it } from "vitest";
+-import { api, db, ownApiEnv, sha256 } from "./helpers";
++import {
++  api,
++  db,
++  ownApiEnv,
++  sessionCookie,
++  sha256,
++  signIn,
++  unsignedIdToken,
++} from "./helpers";
+ import { spawnApi } from "./support";
+ 
+ // The APIs that a test starts to see them stop, should one start after all
+@@ -10,6 +18,7 @@ beforeEach(async () => {
+   await db.deviceEnrollment.deleteMany({
+     where: { deviceId: { startsWith: "e2e-enroll-" } },
+   });
++  await db.user.deleteMany({ where: { googleId: { startsWith: "e2e-enroll-" } } });
+ });
+ 
+ function post(path: string, body: object, address = "192.0.2.10") {
+@@ -76,6 +85,39 @@ describe("device enrollment", () => {
+     },
+   );
+ 
++  it("stores the screen image a device sends, up to 64 KiB", async () => {
++    const image = Buffer.concat([
++      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
++      Buffer.alloc(64 * 1024 - 4, 7),
++    ]);
++
++    const created = await post("/devices/enrollments", {
++      deviceId: "e2e-enroll-5",
++      secretHash: sha256(Buffer.from("secret-5")),
++      screen: image.toString("base64"),
++    });
++
++    expect(created.status).toBe(201);
++    const row = await db.deviceEnrollment.findFirstOrThrow({
++      where: { deviceId: "e2e-enroll-5" },
++    });
++    expect(Buffer.from(row.screen!).equals(image)).toBe(true);
++  });
++
++  it.each([
++    ["larger than 64 KiB", Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(64 * 1024)])],
++    ["not a JPEG", Buffer.from("<html><script>alert(1)</script></html>")],
++  ])("answers 422 for a screen image that is %s", async (_label, image) => {
++    const created = await post("/devices/enrollments", {
++      deviceId: "e2e-enroll-6",
++      secretHash: sha256(Buffer.from("secret-6")),
++      screen: image.toString("base64"),
++    });
++
++    expect(created.status).toBe(422);
++    expect(await db.deviceEnrollment.count({ where: { deviceId: "e2e-enroll-6" } })).toBe(0);
++  });
++
+   it("answers 422 for a malformed request", async () => {
+     const response = await post("/devices/enrollments", { deviceId: "e2e-enroll-2" });
+     expect(response.status).toBe(422);
+@@ -85,6 +127,8 @@ describe("device enrollment", () => {
+     for (const [method, path] of [
+       ["GET", "/devices/enrollments"],
+       ["GET", "/devices/enrollments/settings"],
++      ["GET", "/devices/enrollments/lookup?userCode=BCDF-GHJK"],
++      ["GET", "/devices/enrollments/screen?userCode=BCDF-GHJK"],
+       ["POST", "/devices/enrollments/claim"],
+       ["POST", "/devices/enrollments/reject"],
+     ]) {
+@@ -92,6 +136,34 @@ describe("device enrollment", () => {
+     }
+   });
+ 
++  it("answers lookup and screen for a session of the login provider, and for no other", async () => {
++    const image = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(60, 7)]);
++    const created = await post("/devices/enrollments", {
++      deviceId: "e2e-enroll-7",
++      secretHash: sha256(Buffer.from("secret-7")),
++      screen: image.toString("base64"),
++    });
++    const { userCode } = await created.json();
++    const get = (path: string, cookie: string) =>
++      api(`/devices/enrollments/${path}?userCode=${userCode}`, { headers: { cookie } });
++
++    // A session whose ID token the provider did not sign
++    const forged = sessionCookie({ id_token: unsignedIdToken({ sub: "e2e-enroll-user" }) });
++    expect((await get("lookup", forged)).status).toBe(401);
++    expect((await get("screen", forged)).status).toBe(401);
++
++    const { cookie } = await signIn({ sub: "e2e-enroll-user", email: "enroll@e2e.test" });
++
++    const lookup = await get("lookup", cookie);
++    expect(lookup.status).toBe(200);
++    expect(await lookup.json()).toMatchObject({ deviceId: "e2e-enroll-7", hasScreen: true });
++
++    const screen = await get("screen", cookie);
++    expect(screen.status).toBe(200);
++    expect(screen.headers.get("content-type")).toBe("image/jpeg");
++    expect(Buffer.from(await screen.arrayBuffer()).equals(image)).toBe(true);
++  });
++
+   it("limits requests per client address, as the proxy reports it", async () => {
+     const poll = (address: string) =>
+       post(
+diff --git a/prisma/migrations/20261223130000_add_enrollment_screen/migration.sql b/prisma/migrations/20261223130000_add_enrollment_screen/migration.sql
+new file mode 100644
+index 0000000..9147a6e
+--- /dev/null
++++ b/prisma/migrations/20261223130000_add_enrollment_screen/migration.sql
+@@ -0,0 +1,2 @@
++-- AlterTable
++ALTER TABLE "DeviceEnrollment" ADD COLUMN "screen" BYTEA;
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 4f2371c..11b7dc3 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -45,6 +45,7 @@ model DeviceEnrollment {
+   status     String   @default("pending") // "pending", "approved" or "rejected"
+   createdAt  DateTime @default(now())
+   expiresAt  DateTime
++  screen     Bytes? // JPEG of the screen the device sees, kept while the enrollment is pending
+ 
+   @@unique([deviceId, secretHash])
+   @@index([expiresAt])
+diff --git a/src/enrollments.ts b/src/enrollments.ts
+index ef6e9b1..452282b 100644
+--- a/src/enrollments.ts
++++ b/src/enrollments.ts
+@@ -55,6 +55,11 @@ const USER_CODE_ATTEMPTS = 5;
+ const MAX_DEVICE_ID_LENGTH = 128;
+ const MAX_SECRET_LENGTH = 256;
+ const MAX_NAME_LENGTH = 100;
++// The image as it is stored. Base64 in the request makes it a third longer,
++// which still fits the 100 kB that express.json() takes by default.
++const MAX_SCREEN_BYTES = 64 * 1024;
++const MAX_SCREEN_BASE64_LENGTH = Math.ceil(MAX_SCREEN_BYTES / 3) * 4;
++const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+ // All rows, pending or decided, that have not expired
+ const MAX_LIVE_ENROLLMENTS = 10_000;
+ // Requests to create an enrollment, per client address and lifetime
+@@ -80,7 +85,8 @@ export const pollLimit = rateLimit({
+   max: 60,
+   key: req => clientAddress(req),
+ });
+-// Guessing a code means calling claim or reject, so they share one budget
++// Guessing a code means calling claim, reject, lookup or screen, so they share
++// one budget
+ export const userLimit = rateLimit({
+   windowMs: 60_000,
+   max: 10,
+@@ -104,15 +110,39 @@ const generateUserCode = () => {
+ const formatUserCode = (code: string) => `${code.slice(0, 4)}-${code.slice(4)}`;
+ 
+ /** Case and dashes do not matter. Null when the input cannot be a user code. */
+-const normalizeUserCode = (input: unknown) => {
++const normalizeUserCode = (input: unknown, where: "body" | "query" = "body") => {
+   if (typeof input !== "string")
+-    throw new UnprocessableEntityError("Missing userCode in body");
++    throw new UnprocessableEntityError(`Missing userCode in ${where}`);
+   const code = input.replace(/-/g, "").toUpperCase();
+   return new RegExp(`^[${USER_CODE_ALPHABET}]{${USER_CODE_LENGTH}}$`).test(code)
+     ? code
+     : null;
+ };
+ 
++/**
++ * The image a device sent with its request: standard base64 of a JPEG of at
++ * most 64 KiB. Null when it sent none.
++ */
++const decodeScreen = (input: unknown) => {
++  if (input === undefined) return null;
++  if (
++    typeof input !== "string" ||
++    input.length > MAX_SCREEN_BASE64_LENGTH ||
++    input.length % 4 !== 0 ||
++    !/^[A-Za-z0-9+/]*={0,2}$/.test(input)
++  ) {
++    throw new UnprocessableEntityError("Invalid screen in body");
++  }
++  const screen = Buffer.from(input, "base64");
++  if (
++    screen.length > MAX_SCREEN_BYTES ||
++    !screen.subarray(0, JPEG_MAGIC.length).equals(JPEG_MAGIC)
++  ) {
++    throw new UnprocessableEntityError("Invalid screen in body");
++  }
++  return screen;
++};
++
+ // Raw queries report a unique violation as P2010 with the Postgres code inside
+ const isUniqueViolation = (e: unknown) =>
+   e instanceof Prisma.PrismaClientKnownRequestError &&
+@@ -132,8 +162,14 @@ type Enrollment = {
+   status: string;
+   createdAt: Date;
+   expiresAt: Date;
++  hasScreen: boolean;
+ };
+ 
++// Everything but the image, which is read only where it is served
++const COLUMNS = Prisma.sql`
++  "id", "deviceId", "userCode", "secretHash", "status", "createdAt", "expiresAt",
++  "screen" IS NOT NULL AS "hasScreen"`;
++
+ const deleteExpired = (db: Prisma.TransactionClient | typeof prisma = prisma) =>
+   db.$executeRaw`DELETE FROM "DeviceEnrollment" WHERE "expiresAt" <= ${DB_NOW}`;
+ 
+@@ -148,13 +184,13 @@ const lockLive = async (tx: Prisma.TransactionClient, where: Prisma.Sql) => {
+     SELECT "id" FROM "DeviceEnrollment" WHERE ${where} FOR UPDATE`;
+   if (!locked) return undefined;
+   const [row] = await tx.$queryRaw<Enrollment[]>`
+-    SELECT * FROM "DeviceEnrollment"
++    SELECT ${COLUMNS} FROM "DeviceEnrollment"
+     WHERE "id" = ${locked.id} AND "expiresAt" > ${DB_NOW}`;
+   return row;
+ };
+ 
+ export const Create = async (req: express.Request, res: express.Response) => {
+-  const { deviceId, secretHash } = (req.body ?? {}) as Record<string, unknown>;
++  const { deviceId, secretHash, screen } = (req.body ?? {}) as Record<string, unknown>;
+   if (
+     typeof deviceId !== "string" ||
+     !deviceId ||
+@@ -165,6 +201,7 @@ export const Create = async (req: express.Request, res: express.Response) => {
+   if (typeof secretHash !== "string" || !/^[0-9a-f]{64}$/.test(secretHash)) {
+     throw new UnprocessableEntityError("Invalid secretHash in body");
+   }
++  const image = decodeScreen(screen);
+ 
+   await deleteExpired();
+ 
+@@ -187,7 +224,7 @@ export const Create = async (req: express.Request, res: express.Response) => {
+           DELETE FROM "DeviceEnrollment"
+           WHERE "deviceId" = ${deviceId} AND "expiresAt" <= ${DB_NOW}`;
+         const existing = await tx.$queryRaw<Enrollment[]>`
+-          SELECT * FROM "DeviceEnrollment"
++          SELECT ${COLUMNS} FROM "DeviceEnrollment"
+           WHERE "deviceId" = ${deviceId} AND "expiresAt" > ${DB_NOW}`;
+         const same = existing.find(e => e.secretHash === secretHash);
+         if (same) {
+@@ -207,9 +244,10 @@ export const Create = async (req: express.Request, res: express.Response) => {
+         }
+ 
+         const [created] = await tx.$queryRaw<Enrollment[]>`
+-          INSERT INTO "DeviceEnrollment" ("deviceId", "secretHash", "userCode", "expiresAt")
+-          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY})
+-          RETURNING *`;
++          INSERT INTO "DeviceEnrollment"
++            ("deviceId", "secretHash", "userCode", "expiresAt", "screen")
++          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY}, ${image})
++          RETURNING ${COLUMNS}`;
+         return created;
+       });
+ 
+@@ -243,7 +281,10 @@ export const Poll = async (req: express.Request, res: express.Response) => {
+   const notFound = () => new NotFoundError("Enrollment not found");
+ 
+   const secretHash = hashSecret(secret);
+-  const candidates = await prisma.deviceEnrollment.findMany({ where: { deviceId } });
++  const candidates = await prisma.deviceEnrollment.findMany({
++    where: { deviceId },
++    select: { id: true, secretHash: true },
++  });
+   const match = candidates.reduce<(typeof candidates)[number] | undefined>(
+     (found, c) => (hashMatches(c.secretHash, secretHash) ? c : found),
+     undefined,
+@@ -319,6 +360,14 @@ export const Claim = async (req: express.Request, res: express.Response) => {
+   let claimed: { deviceId: string; name: string | null } | "adopted" | null;
+   try {
+     claimed = await prisma.$transaction(async tx => {
++      // One claim at a time per device, under the lock its requests take: the
++      // claim that wins removes the device's other enrollments, and two claims
++      // of two of its codes would otherwise wait for each other's row
++      const [found] = await tx.$queryRaw<{ deviceId: string }[]>`
++        SELECT "deviceId" FROM "DeviceEnrollment" WHERE "userCode" = ${code}`;
++      if (!found) return null;
++      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${found.deviceId}, 0))`;
++
+       // Of two claims of one code, the second waits on the row here and then
+       // finds what the first did. A code that expires meanwhile is not found.
+       const enrollment = await lockLive(tx, Prisma.sql`"userCode" = ${code}`);
+@@ -346,8 +395,13 @@ export const Claim = async (req: express.Request, res: express.Response) => {
+ 
+       await tx.$executeRaw`
+         UPDATE "DeviceEnrollment"
+-        SET "status" = 'approved', "expiresAt" = ${DB_EXPIRY}
++        SET "status" = 'approved', "expiresAt" = ${DB_EXPIRY}, "screen" = NULL
+         WHERE "id" = ${enrollment.id}`;
++      // The device's other codes are moot now, and what they show is not for
++      // anyone but its owner
++      await tx.$executeRaw`
++        DELETE FROM "DeviceEnrollment"
++        WHERE "deviceId" = ${enrollment.deviceId} AND "id" <> ${enrollment.id}`;
+ 
+       await tx.device.create({
+         data: {
+@@ -386,7 +440,7 @@ export const Reject = async (req: express.Request, res: express.Response) => {
+         // As for a claim: the device has a lifetime from now to collect the answer
+         await tx.$executeRaw`
+           UPDATE "DeviceEnrollment"
+-          SET "status" = 'rejected', "expiresAt" = ${DB_EXPIRY}
++          SET "status" = 'rejected', "screen" = NULL, "expiresAt" = ${DB_EXPIRY}
+           WHERE "id" = ${enrollment.id}`;
+         return true;
+       })
+@@ -396,6 +450,62 @@ export const Reject = async (req: express.Request, res: express.Response) => {
+   return res.status(204).send();
+ };
+ 
++// A device adopted the other way keeps its pending codes until they expire or
++// are claimed. They can no longer be claimed, so they show nothing either.
++const NOT_ADOPTED = Prisma.sql`NOT EXISTS (
++  SELECT 1 FROM "Device" WHERE "Device"."id" = "DeviceEnrollment"."deviceId")`;
++
++/**
++ * The pending, unexpired enrollment a user code stands for, if there is one
++ * and its device has not been adopted.
++ */
++const findPending = async (code: string | null) => {
++  await deleteExpired();
++  if (!code) return undefined;
++  const [enrollment] = await prisma.$queryRaw<Enrollment[]>`
++    SELECT ${COLUMNS} FROM "DeviceEnrollment"
++    WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
++      AND ${NOT_ADOPTED}`;
++  return enrollment;
++};
++
++/** What a code stands for, so a user can look before claiming it. Claims nothing. */
++export const Lookup = async (req: express.Request, res: express.Response) => {
++  const enrollment = await findPending(normalizeUserCode(req.query?.userCode, "query"));
++  if (!enrollment) throw new NotFoundError("Enrollment not found");
++
++  return res.json({
++    deviceId: enrollment.deviceId,
++    createdAt: enrollment.createdAt.toISOString(),
++    expiresAt: enrollment.expiresAt.toISOString(),
++    hasScreen: enrollment.hasScreen,
++  });
++};
++
++export const Screen = async (req: express.Request, res: express.Response) => {
++  const code = normalizeUserCode(req.query?.userCode, "query");
++
++  await deleteExpired();
++  const [enrollment] = code
++    ? await prisma.$queryRaw<{ screen: Uint8Array }[]>`
++        SELECT "screen" FROM "DeviceEnrollment"
++        WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
++          AND "screen" IS NOT NULL AND ${NOT_ADOPTED}`
++    : [];
++  // No such code and a code without an image answer the same
++  if (!enrollment) throw new NotFoundError("Enrollment not found");
++
++  // The bytes came from a device nobody has vouched for yet: they are only
++  // ever an image, shown in place and never kept by a cache
++  res.set({
++    "Content-Type": "image/jpeg",
++    "Cache-Control": "no-store",
++    "X-Content-Type-Options": "nosniff",
++    "Content-Disposition": "inline",
++  });
++  return res.send(Buffer.from(enrollment.screen));
++};
++
+ // Listing every pending enrollment shows its device id and code to any
+ // signed-in user, so it is for deployments where that is acceptable
+ const pendingListEnabled = () => process.env.ENROLLMENT_PENDING_LIST === "true";
+@@ -410,7 +520,7 @@ export const List = async (req: express.Request, res: express.Response) => {
+   // Every pending enrollment: the table is capped, so the list is bounded
+   await deleteExpired();
+   const enrollments = await prisma.$queryRaw<Enrollment[]>`
+-    SELECT * FROM "DeviceEnrollment"
++    SELECT ${COLUMNS} FROM "DeviceEnrollment"
+     WHERE "status" = 'pending' AND "expiresAt" > ${DB_NOW}
+     ORDER BY "createdAt" DESC`;
+ 
+@@ -420,6 +530,7 @@ export const List = async (req: express.Request, res: express.Response) => {
+       userCode: formatUserCode(e.userCode),
+       createdAt: e.createdAt.toISOString(),
+       expiresAt: e.expiresAt.toISOString(),
++      hasScreen: e.hasScreen,
+     })),
+   );
+ };
+diff --git a/src/index.ts b/src/index.ts
+index 48dcbd6..d69799d 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -158,6 +158,8 @@ app.post("/devices/enrollments", Enrollments.createLimit, Enrollments.Create);
+ app.post("/devices/enrollments/poll", Enrollments.pollLimit, Enrollments.Poll);
+ app.post("/devices/enrollments/claim", authenticated, Enrollments.userLimit, Enrollments.Claim);
+ app.post("/devices/enrollments/reject", authenticated, Enrollments.userLimit, Enrollments.Reject);
++app.get("/devices/enrollments/lookup", authenticated, Enrollments.userLimit, Enrollments.Lookup);
++app.get("/devices/enrollments/screen", authenticated, Enrollments.userLimit, Enrollments.Screen);
+ app.get("/devices/enrollments/settings", authenticated, Enrollments.Settings);
+ app.get("/devices/enrollments", authenticated, Enrollments.List);
+ app.get("/devices/:id", authenticated, Devices.Retrieve);
+@@ -246,7 +248,9 @@ app.use(
+       ...(isProduction ? {} : { stack: err.stack }),
+     };
+ 
+-    console.error(err);
++    // body-parser attaches the request body to its errors, and the message of
++    // a JSON syntax error quotes a piece of it: neither goes to the log
++    console.error("body" in err ? `${err.name}: ${(err as { type?: string }).type}` : err);
+ 
+     res.status(statusCode).json(payload);
+   },
+diff --git a/test/enrollment-routes.test.ts b/test/enrollment-routes.test.ts
+new file mode 100644
+index 0000000..b0422e6
+--- /dev/null
++++ b/test/enrollment-routes.test.ts
+@@ -0,0 +1,269 @@
++import { createHash, randomBytes } from "crypto";
++import { once } from "events";
++import type { Server } from "http";
++import type { AddressInfo } from "net";
++import { inspect } from "util";
++import express from "express";
++import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
++
++import { stubGoogleLogin, testPrisma, unsignedJwt } from "./setup";
++
++// The enrollment routes as src/index.ts wires them, over HTTP: the body parser,
++// the session check, the rate limits and the headers are the real ones. Only
++// what reaches outside is replaced: the login provider's check of the ID
++// token, the signaling server and the scheduled release sync.
++vi.mock("../src/webrtc-signaling", () => ({
++  activeConnections: new Map(),
++  initializeWebRTCSignaling: () => {},
++}));
++
++vi.mock("../src/release-sync", async importOriginal => ({
++  ...(await importOriginal<typeof import("../src/release-sync")>()),
++  scheduleReleaseSync: () => {},
++}));
++
++// A request is signed in as the user named in x-test-user
++vi.mock("../src/auth", async importOriginal => {
++  const { UnauthorizedError } = await import("../src/errors");
++  return {
++    ...(await importOriginal<typeof import("../src/auth")>()),
++    authenticated: (req: express.Request, res: express.Response, next: () => void) => {
++      const sub = req.headers["x-test-user"];
++      if (!sub) throw new UnauthorizedError();
++      req.session = { id_token: unsignedJwt({ sub }) };
++      next();
++    },
++  };
++});
++
++const DEVICE_PREFIX = "enrollment-routes-test-";
++const USER_PREFIX = "enrollment-routes-test-user-";
++const MAX_SCREEN_BYTES = 64 * 1024;
++
++const jpeg = (size: number) =>
++  Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(size - 4, 7)]);
++
++let server: Server;
++let apiUrl: string;
++let address = 0;
++
++/** A device asks to be enrolled; each call comes from an address of its own. */
++function enrol(deviceId: string, screen?: Buffer) {
++  return fetch(`${apiUrl}/devices/enrollments`, {
++    method: "POST",
++    headers: { "content-type": "application/json", "x-real-ip": `192.0.2.${++address}` },
++    body: JSON.stringify({
++      deviceId,
++      secretHash: createHash("sha256").update(deviceId).digest("hex"),
++      screen: screen?.toString("base64"),
++    }),
++  });
++}
++
++function as(user: string, method: string, path: string, body?: object) {
++  return fetch(`${apiUrl}/devices/enrollments/${path}`, {
++    method,
++    headers: { "content-type": "application/json", "x-test-user": USER_PREFIX + user },
++    body: body && JSON.stringify(body),
++  });
++}
++
++beforeAll(async () => {
++  vi.stubEnv("PORT", "0");
++  vi.stubEnv("COOKIE_SECRET", "enrollment-routes-test-cookie-secret");
++  // The settings the API does not start without; no request here reaches them
++  vi.stubEnv("API_HOSTNAME", "https://api.example.test");
++  vi.stubEnv("APP_HOSTNAME", "https://app.example.test");
++  stubGoogleLogin("enrollment-routes-test-client", "enrollment-routes-test-secret");
++  vi.stubEnv("REAL_IP_HEADER", "x-real-ip");
++
++  const listen = vi.spyOn(express.application, "listen");
++  await import("../src/index");
++  server = listen.mock.results[0].value as Server;
++  if (!server.listening) await once(server, "listening");
++  apiUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++});
++
++afterEach(async () => {
++  await testPrisma.deviceEnrollment.deleteMany({
++    where: { deviceId: { startsWith: DEVICE_PREFIX } },
++  });
++});
++
++afterAll(async () => {
++  server.closeAllConnections();
++  await new Promise(resolve => server.close(resolve));
++  const { prisma } = await import("../src/db");
++  await prisma.$disconnect();
++  vi.unstubAllEnvs();
++  vi.restoreAllMocks();
++});
++
++describe("enrollment routes", () => {
++  it("takes the largest screen image within the JSON body limit, with the longest device id", async () => {
++    const deviceId = DEVICE_PREFIX.padEnd(128, "d");
++
++    const created = await enrol(deviceId, jpeg(MAX_SCREEN_BYTES));
++
++    expect(created.status).toBe(201);
++    const row = await testPrisma.deviceEnrollment.findFirstOrThrow({ where: { deviceId } });
++    expect(row.screen!.length).toBe(MAX_SCREEN_BYTES);
++  });
++
++  it("answers 422 for a screen image one byte too large", async () => {
++    const created = await enrol(`${DEVICE_PREFIX}large`, jpeg(MAX_SCREEN_BYTES + 1));
++
++    expect(created.status).toBe(422);
++    expect((await created.json()).name).toBe("UnprocessableEntityError");
++  });
++
++  describe("a body the JSON parser refuses", () => {
++    // What express.json() takes by default; the create route does not get more
++    const JSON_LIMIT = 100 * 1024;
++    /** A JSON body of exactly `size` bytes, valid but for what the route asks. */
++    const bodyOf = (size: number) => {
++      const empty = JSON.stringify({ deviceId: "d", pad: "" });
++      return JSON.stringify({ deviceId: "d", pad: "p".repeat(size - empty.length) });
++    };
++    const send = (path: string, body: string) =>
++      fetch(`${apiUrl}/devices/enrollments${path}`, {
++        method: "POST",
++        headers: { "content-type": "application/json", "x-real-ip": `192.0.2.${++address}` },
++        body,
++      });
++
++    it.each([
++      ["the create route", ""],
++      ["another JSON route", "/poll"],
++    ])("%s takes a body of 100 KiB and refuses one a byte longer", async (_, path) => {
++      // Parsed, and then refused for what is missing in it
++      const within = await send(path, bodyOf(JSON_LIMIT));
++      expect(within.status).toBe(422);
++
++      const over = await send(path, bodyOf(JSON_LIMIT + 1));
++      expect(over.ok).toBe(false);
++      expect((await over.json()).name).toBe("PayloadTooLargeError");
++    });
++
++    it("refuses an enrollment whose body is over the limit and stores nothing", async () => {
++      const deviceId = `${DEVICE_PREFIX}oversized`;
++      const created = await send(
++        "",
++        JSON.stringify({
++          deviceId,
++          secretHash: createHash("sha256").update(deviceId).digest("hex"),
++          screen: jpeg(MAX_SCREEN_BYTES).toString("base64"),
++          pad: "p".repeat(JSON_LIMIT),
++        }),
++      );
++
++      expect((await created.json()).name).toBe("PayloadTooLargeError");
++      expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(0);
++    });
++
++    it.each([
++      // The parser's message quotes what is around a token it did not expect
++      ["a token out of place before the image", (screen: string) => `{"screen":x"${screen}"}`],
++      ["a token out of place after the image", (screen: string) => `{"screen":"${screen}"x}`],
++      ["a body cut off inside the image", (screen: string) => `{"deviceId":"d","screen":"${screen}`],
++    ])("logs nothing of the screen image for %s", async (_, malformed) => {
++      const screen = Buffer.concat([jpeg(4), randomBytes(3000)]).toString("base64");
++      const logged: string[] = [];
++      const spies = (["error", "warn", "log", "info", "debug"] as const).map(level =>
++        vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
++          logged.push(args.map(arg => inspect(arg, { depth: 8 })).join(" "));
++        }),
++      );
++      let response: globalThis.Response;
++      try {
++        response = await send("", malformed(screen));
++      } finally {
++        spies.forEach(spy => spy.mockRestore());
++      }
++
++      expect(response.ok).toBe(false);
++      // The failure is still logged, as a parse error
++      const log = logged.join("\n");
++      expect(log).toContain("entity.parse.failed");
++      // No piece of the image, however short
++      const pieces = Array.from({ length: screen.length - 5 }, (_, at) => screen.slice(at, at + 6));
++      expect(pieces.filter(piece => log.includes(piece))).toEqual([]);
++    });
++  });
++
++  it("serves the screen image to a signed-in user as an image and nothing else", async () => {
++    const image = jpeg(3000);
++    const { userCode } = await (await enrol(`${DEVICE_PREFIX}seen`, image)).json();
++
++    const found = await as("viewer", "GET", `lookup?userCode=${userCode}`);
++    expect(found.status).toBe(200);
++    expect(await found.json()).toMatchObject({
++      deviceId: `${DEVICE_PREFIX}seen`,
++      hasScreen: true,
++    });
++
++    const served = await as("viewer", "GET", `screen?userCode=${userCode}`);
++    expect(served.status).toBe(200);
++    expect(served.headers.get("content-type")).toBe("image/jpeg");
++    expect(served.headers.get("content-length")).toBe(String(image.length));
++    expect(served.headers.get("cache-control")).toBe("no-store");
++    expect(served.headers.get("x-content-type-options")).toBe("nosniff");
++    expect(served.headers.get("content-disposition")).toBe("inline");
++    expect(Buffer.from(await served.arrayBuffer()).equals(image)).toBe(true);
++  });
++
++  it.each(["lookup", "screen"])("GET %s answers 401 without a session", async path => {
++    const response = await fetch(
++      `${apiUrl}/devices/enrollments/${path}?userCode=BCDF-GHJK`,
++    );
++
++    expect(response.status).toBe(401);
++  });
++
++  it.each(["lookup", "screen"])(
++    "GET %s is not taken for a device id",
++    async path => {
++      // /devices/:id would answer 404 "Device not found"
++      const response = await as("router", "GET", `${path}?userCode=BCDF-GHJK`);
++
++      expect(response.status).toBe(404);
++      expect((await response.json()).message).toBe("Enrollment not found");
++    },
++  );
++
++  it("counts lookup and screen toward the budget claim and reject share, per user", async () => {
++    await testPrisma.user.create({ data: { googleId: `${USER_PREFIX}guesser` } });
++    try {
++      const guess = { userCode: "BCDF-GHJK" };
++      const statuses: number[] = [];
++      for (const [method, path, body] of [
++        ["GET", "lookup?userCode=BCDF-GHJK"],
++        ["GET", "screen?userCode=BCDF-GHJK"],
++        ["POST", "claim", guess],
++        ["POST", "reject", guess],
++        ["GET", "lookup?userCode=BCDF-GHJK"],
++        ["GET", "screen?userCode=BCDF-GHJK"],
++        ["GET", "lookup?userCode=BCDF-GHJK"],
++        ["GET", "screen?userCode=BCDF-GHJK"],
++        ["GET", "lookup?userCode=BCDF-GHJK"],
++        ["GET", "screen?userCode=BCDF-GHJK"],
++      ] as [string, string, object?][]) {
++        statuses.push((await as("guesser", method, path, body)).status);
++      }
++      // 10 guesses a minute, whichever way they are made
++      expect(statuses).toEqual(Array(10).fill(404));
++
++      for (const path of ["lookup", "screen"]) {
++        const limited = await as("guesser", "GET", `${path}?userCode=BCDF-GHJK`);
++        expect(limited.status, path).toBe(429);
++        expect(limited.headers.get("retry-after"), path).toMatch(/^\d+$/);
++      }
++      expect((await as("guesser", "POST", "claim", guess)).status).toBe(429);
++
++      // Another user has a budget of their own
++      expect((await as("other", "GET", "lookup?userCode=BCDF-GHJK")).status).toBe(404);
++    } finally {
++      await testPrisma.user.deleteMany({ where: { googleId: { startsWith: USER_PREFIX } } });
++    }
++  });
++});
+diff --git a/test/enrollments.test.ts b/test/enrollments.test.ts
+index bb6d9ee..7667caf 100644
+--- a/test/enrollments.test.ts
++++ b/test/enrollments.test.ts
+@@ -13,8 +13,18 @@ vi.mock("../src/auth", () => ({
+   verifySession: async () => ({ sub: "enrollments-test-google-id" }),
+ }));
+ 
+-const { Claim, Create, List, Poll, Reject, Settings, createLimit, enrollmentTtlSeconds } =
+-  await import("../src/enrollments");
++const {
++  Claim,
++  Create,
++  List,
++  Lookup,
++  Poll,
++  Reject,
++  Screen,
++  Settings,
++  createLimit,
++  enrollmentTtlSeconds,
++} = await import("../src/enrollments");
+ const { Delete } = await import("../src/devices");
+ 
+ const GOOGLE_ID = "enrollments-test-google-id";
+@@ -26,6 +36,12 @@ const CLIENT_ID = "enrollments-test-client-id";
+ // Not Google: the answer must carry the issuer as discovered
+ const ISSUER = "https://login.example.test/realm/";
+ const CODE_PATTERN = /^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/;
++const MAX_SCREEN_BYTES = 64 * 1024;
++
++/** Bytes that begin like a JPEG, which is all the cloud looks at. */
++function jpeg(size = 2048): Buffer {
++  return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(size - 4, 7)]);
++}
+ 
+ function bodyRequest(body: unknown): Request {
+   return { body } as unknown as Request;
+@@ -38,10 +54,27 @@ function sessionRequest(body: unknown, sub = GOOGLE_ID): Request {
+   } as unknown as Request;
+ }
+ 
+-function mockResponse(): Response & { _json: any; _status: number } {
++function queryRequest(query: Record<string, unknown>, sub = GOOGLE_ID): Request {
++  return { ...sessionRequest(undefined, sub), query } as unknown as Request;
++}
++
++type MockResponse = Response & {
++  _json: any;
++  _status: number;
++  _headers: Record<string, string>;
++  _body: any;
++};
++
++function mockResponse(): MockResponse {
+   const res = {
+     _json: null,
+     _status: 200,
++    _headers: {} as Record<string, string>,
++    _body: undefined,
++    set: vi.fn(function (this: any, headers: Record<string, string>) {
++      Object.assign(this._headers, headers);
++      return this;
++    }),
+     status: vi.fn(function (this: any, code: number) {
+       this._status = code;
+       return this;
+@@ -50,11 +83,12 @@ function mockResponse(): Response & { _json: any; _status: number } {
+       this._json = data;
+       return this;
+     }),
+-    send: vi.fn(function (this: any) {
++    send: vi.fn(function (this: any, body?: unknown) {
++      this._body = body;
+       return this;
+     }),
+   };
+-  return res as unknown as Response & { _json: any; _status: number };
++  return res as unknown as MockResponse;
+ }
+ 
+ async function call(
+@@ -71,6 +105,10 @@ const create = (body: Record<string, unknown> = {}) =>
+ const poll = (body: Record<string, unknown> = {}) =>
+   call(Poll, bodyRequest({ deviceId: DEVICE_ID, secret: SECRET, ...body }));
+ const claim = (body: unknown, sub?: string) => call(Claim, sessionRequest(body, sub));
++const lookup = (userCode: unknown) => call(Lookup, queryRequest({ userCode }));
++const screen = (userCode: unknown) => call(Screen, queryRequest({ userCode }));
++const storedScreen = async (deviceId = DEVICE_ID) =>
++  (await testPrisma.deviceEnrollment.findFirstOrThrow({ where: { deviceId } })).screen;
+ 
+ async function enrol(): Promise<string> {
+   return (await create())._json.userCode;
+@@ -297,6 +335,61 @@ describe("device enrollment", () => {
+       ).toBe(live.userCode);
+     });
+ 
++    it("stores the screen image a device sends, decoded", async () => {
++      const image = jpeg();
++
++      expect((await create({ screen: image.toString("base64") }))._status).toBe(201);
++
++      expect(Buffer.from((await storedScreen())!).equals(image)).toBe(true);
++    });
++
++    it("stores no image when the device sends none", async () => {
++      await create();
++
++      expect(await storedScreen()).toBeNull();
++    });
++
++    it("takes an image of exactly 64 KiB and answers 422 for one byte more", async () => {
++      const largest = jpeg(MAX_SCREEN_BYTES);
++      await rejection(create({ screen: jpeg(MAX_SCREEN_BYTES + 1).toString("base64") }), 422);
++      // Two more bytes fill the last base64 group, so the text is no longer
++      await rejection(create({ screen: jpeg(MAX_SCREEN_BYTES + 2).toString("base64") }), 422);
++      expect(
++        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
++      ).toBe(0);
++
++      expect((await create({ screen: largest.toString("base64") }))._status).toBe(201);
++      expect((await storedScreen())!.length).toBe(MAX_SCREEN_BYTES);
++    });
++
++    it.each([
++      ["a screen that is not a string", 7],
++      ["a null screen", null],
++      ["an empty screen", ""],
++      ["a screen that is not base64", "not base64!"],
++      ["a screen in URL-safe base64", Buffer.from([0xff, 0xd8, 0xff, 0xfb, 0xff]).toString("base64url")],
++      ["a screen without its base64 padding", jpeg(8).toString("base64").replace(/=+$/, "")],
++      ["a screen with a line break in it", `${jpeg(9).toString("base64")}\n`],
++      ["a screen that is a PNG", Buffer.from("89504e470d0a1a0a", "hex").toString("base64")],
++      ["a screen that is HTML", Buffer.from("<html><script>").toString("base64")],
++      ["a screen cut off inside the JPEG marker", Buffer.from([0xff, 0xd8]).toString("base64")],
++    ])("answers 422 for %s and stores nothing", async (_label, value) => {
++      await rejection(create({ screen: value }), 422);
++      expect(
++        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
++      ).toBe(0);
++    });
++
++    it("keeps the first image when the same request is repeated with another", async () => {
++      const first = jpeg(100);
++      const code = (await create({ screen: first.toString("base64") }))._json.userCode;
++
++      const again = await create({ screen: jpeg(200).toString("base64") });
++
++      expect(again._json.userCode).toBe(code);
++      expect(Buffer.from((await storedScreen())!).equals(first)).toBe(true);
++    });
++
+     it("deletes expired enrollments, so they do not count toward the cap", async () => {
+       for (const hash of ["a", "b", "c"]) {
+         await testPrisma.deviceEnrollment.create({
+@@ -731,6 +824,245 @@ describe("device enrollment", () => {
+     });
+   });
+ 
++  describe("GET /devices/enrollments/lookup", () => {
++    it("answers what a pending code stands for and claims nothing", async () => {
++      const created = await create();
++
++      const res = await lookup(created._json.userCode);
++
++      expect(res._status).toBe(200);
++      const row = await testPrisma.deviceEnrollment.findFirstOrThrow({
++        where: { deviceId: DEVICE_ID },
++      });
++      expect(res._json).toEqual({
++        deviceId: DEVICE_ID,
++        createdAt: row.createdAt.toISOString(),
++        expiresAt: created._json.expiresAt,
++        hasScreen: false,
++      });
++      expect(row.status).toBe("pending");
++      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
++      expect((await poll())._json).toEqual({ status: "pending" });
++    });
++
++    it("says when there is a screen image", async () => {
++      const created = await create({ screen: jpeg().toString("base64") });
++
++      expect((await lookup(created._json.userCode))._json.hasScreen).toBe(true);
++    });
++
++    it("compares the code ignoring case and the dash", async () => {
++      const code = await enrol();
++
++      const res = await lookup(code.replace("-", "").toLowerCase());
++
++      expect(res._json.deviceId).toBe(DEVICE_ID);
++    });
++
++    it("answers 404, and the same, for an unknown, a malformed, an expired, a claimed and a rejected code", async () => {
++      const errors: any[] = [];
++      const failed = (promise: Promise<unknown>) =>
++        promise.then(
++          () => errors.push(undefined),
++          e => errors.push(e),
++        );
++
++      await failed(lookup("BCDF-GHJK"));
++      await failed(lookup("not a code"));
++
++      const expired = await enrol();
++      await testPrisma.deviceEnrollment.updateMany({
++        where: { deviceId: DEVICE_ID },
++        data: { expiresAt: new Date(Date.now() - 1000) },
++      });
++      await failed(lookup(expired));
++
++      const claimed = await enrol();
++      await claim({ userCode: claimed });
++      await failed(lookup(claimed));
++
++      const rejected = await create({ deviceId: "enrollments-test-rejected" });
++      await call(Reject, sessionRequest({ userCode: rejected._json.userCode }));
++      await failed(lookup(rejected._json.userCode));
++
++      expect(errors.map(e => e?.status)).toEqual([404, 404, 404, 404, 404]);
++      expect(new Set(errors.map(e => e.message)).size).toBe(1);
++    });
++
++    it.each([
++      ["no userCode", undefined],
++      ["a userCode given twice", ["BCDF-GHJK", "BCDF-GHJL"]],
++    ])("answers 422 for %s", async (_label, userCode) => {
++      await rejection(lookup(userCode), 422);
++    });
++  });
++
++  describe("GET /devices/enrollments/screen", () => {
++    it("serves the image as a JPEG that is shown in place and not cached or sniffed", async () => {
++      const image = jpeg();
++      const created = await create({ screen: image.toString("base64") });
++
++      const res = await screen(created._json.userCode.toLowerCase());
++
++      expect(res._status).toBe(200);
++      expect(res._headers).toEqual({
++        "Content-Type": "image/jpeg",
++        "Cache-Control": "no-store",
++        "X-Content-Type-Options": "nosniff",
++        "Content-Disposition": "inline",
++      });
++      expect(Buffer.isBuffer(res._body)).toBe(true);
++      expect(res._body.equals(image)).toBe(true);
++      // Looking does not claim
++      expect((await poll())._json).toEqual({ status: "pending" });
++    });
++
++    it("answers 404, and the same, for a code without an image and for an unknown code", async () => {
++      const code = await enrol();
++      const errors: any[] = [];
++      for (const userCode of [code, "BCDF-GHJK", "not a code"]) {
++        await screen(userCode).catch(e => errors.push(e));
++      }
++
++      expect(errors.map(e => e.status)).toEqual([404, 404, 404]);
++      expect(new Set(errors.map(e => e.message)).size).toBe(1);
++    });
++
++    it("answers 422 without a userCode", async () => {
++      await rejection(screen(undefined), 422);
++    });
++
++    it("no longer has the image once the enrollment expired, and the row is gone", async () => {
++      const created = await create({ screen: jpeg().toString("base64") });
++      await testPrisma.deviceEnrollment.updateMany({
++        where: { deviceId: DEVICE_ID },
++        data: { expiresAt: new Date(Date.now() - 1000) },
++      });
++
++      await rejection(screen(created._json.userCode), 404);
++
++      expect(
++        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
++      ).toBe(0);
++    });
++
++    it("drops the image when the code is claimed", async () => {
++      const created = await create({ screen: jpeg().toString("base64") });
++
++      await claim({ userCode: created._json.userCode });
++
++      await rejection(screen(created._json.userCode), 404);
++      expect(await storedScreen()).toBeNull();
++      // The device still collects its token
++      expect((await poll())._json.status).toBe("approved");
++    });
++
++    it("drops the image when the code is rejected", async () => {
++      const created = await create({ screen: jpeg().toString("base64") });
++
++      await call(Reject, sessionRequest({ userCode: created._json.userCode }));
++
++      await rejection(screen(created._json.userCode), 404);
++      expect(await storedScreen()).toBeNull();
++    });
++
++    it("removes the image with the enrollment when the device is adopted another way", async () => {
++      const created = await create({ screen: jpeg().toString("base64") });
++      const user = await testPrisma.user.findUniqueOrThrow({
++        where: { googleId: GOOGLE_ID },
++      });
++      await testPrisma.device.create({ data: { id: DEVICE_ID, userId: user.id } });
++
++      await rejection(claim({ userCode: created._json.userCode }), 409);
++
++      expect(
++        await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
++      ).toBe(0);
++    });
++
++    it.each([
++      ["lookup", lookup],
++      ["screen", screen],
++    ])("%s answers 404 for a pending code whose device was adopted meanwhile", async (_, get) => {
++      const created = await create({ screen: jpeg().toString("base64") });
++      expect((await get(created._json.userCode))._status).toBe(200);
++      const user = await testPrisma.user.findUniqueOrThrow({
++        where: { googleId: GOOGLE_ID },
++      });
++      await testPrisma.device.create({ data: { id: DEVICE_ID, userId: user.id } });
++
++      await rejection(get(created._json.userCode), 404);
++    });
++  });
++
++  describe("a device with several codes", () => {
++    const OTHER_SECRET = "enrollments-test-other-secret";
++    const otherHash = createHash("sha256").update(OTHER_SECRET).digest("hex");
++
++    it("removes the device's other enrollments when one of its codes is claimed", async () => {
++      const first = await create({ screen: jpeg().toString("base64") });
++      const second = await create({
++        secretHash: otherHash,
++        screen: jpeg().toString("base64"),
++      });
++      const decided = await create({ secretHash: "c".repeat(64) });
++      await call(Reject, sessionRequest({ userCode: decided._json.userCode }));
++      const unrelated = await create({ deviceId: "enrollments-test-unrelated" });
++
++      await claim({ userCode: first._json.userCode });
++
++      const rows = await testPrisma.deviceEnrollment.findMany({
++        where: { deviceId: DEVICE_ID },
++      });
++      expect(rows.map(r => [r.secretHash, r.status])).toEqual([[SECRET_HASH, "approved"]]);
++      // The second code shows and claims nothing any more
++      await rejection(lookup(second._json.userCode), 404);
++      await rejection(screen(second._json.userCode), 404);
++      await rejection(claim({ userCode: second._json.userCode }, OTHER_GOOGLE_ID), 404);
++      await rejection(poll({ secret: OTHER_SECRET }), 404);
++      // The claimed one still hands over its token, and other devices are untouched
++      expect((await poll())._json.status).toBe("approved");
++      expect((await lookup(unrelated._json.userCode))._status).toBe(200);
++    });
++
++    it("keeps the device's other enrollments when a claim does not go through", async () => {
++      const first = await create();
++      await create({ secretHash: otherHash });
++      await testPrisma.deviceEnrollment.updateMany({
++        where: { deviceId: DEVICE_ID, secretHash: SECRET_HASH },
++        data: { expiresAt: new Date(Date.now() - 1000) },
++      });
++
++      await rejection(claim({ userCode: first._json.userCode }), 404);
++
++      expect((await poll({ secret: OTHER_SECRET }))._json).toEqual({ status: "pending" });
++    });
++
++    it("lets exactly one of two concurrent claims of a device's two codes win", async () => {
++      for (let round = 0; round < 5; round++) {
++        const first = await create();
++        const second = await create({ secretHash: otherHash });
++
++        const results = await Promise.allSettled([
++          claim({ userCode: first._json.userCode }),
++          claim({ userCode: second._json.userCode }, OTHER_GOOGLE_ID),
++        ]);
++
++        const won = results.filter(r => r.status === "fulfilled");
++        const lost = results.filter(r => r.status === "rejected") as PromiseRejectedResult[];
++        expect(won).toHaveLength(1);
++        // The loser's code is gone, or it found the device adopted
++        expect([404, 409]).toContain(lost[0].reason.status);
++        expect(
++          await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
++        ).toBe(1);
++
++        await testPrisma.device.deleteMany({ where: { id: DEVICE_ID } });
++        await testPrisma.deviceEnrollment.deleteMany({ where: { deviceId: DEVICE_ID } });
++      }
++    });
++  });
++
+   describe("pending list", () => {
+     it("lists every pending enrollment, not only the first 100", async () => {
+       vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
+@@ -798,9 +1130,27 @@ describe("device enrollment", () => {
+         "createdAt",
+         "deviceId",
+         "expiresAt",
++        "hasScreen",
+         "userCode",
+       ]);
+     });
++
++    it("tells for each row whether it has a screen image, without the image", async () => {
++      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
++      const image = jpeg();
++      await create({ screen: image.toString("base64") });
++      await create({ deviceId: "enrollments-test-blind" });
++
++      const res = await call(List, sessionRequest(undefined));
++
++      const mine = res._json.filter((e: any) =>
++        e.deviceId.startsWith("enrollments-test-"),
++      );
++      expect(
++        Object.fromEntries(mine.map((e: any) => [e.deviceId, e.hasScreen])),
++      ).toEqual({ [DEVICE_ID]: true, "enrollments-test-blind": false });
++      expect(JSON.stringify(res._json)).not.toContain(image.toString("base64"));
++    });
+   });
+   describe("ENROLLMENT_TTL_SECONDS", () => {
+     // The lifetime is read when the module loads, as at startup
+-- 
+2.53.0
+
