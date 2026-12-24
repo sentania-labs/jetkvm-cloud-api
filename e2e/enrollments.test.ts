@@ -116,6 +116,130 @@ describe("device enrollment", () => {
     expect(await db.deviceEnrollment.count({ where: { deviceId: "e2e-enroll-6" } })).toBe(0);
   });
 
+  describe("a device that withdraws its enrollment", () => {
+    const image = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(100, 7)]);
+    // Each from an address of its own: an address may ask 10 times a minute
+    let address = 100;
+    const enrol = (deviceId: string, secret: string) =>
+      post(
+        "/devices/enrollments",
+        {
+          deviceId,
+          secretHash: sha256(Buffer.from(secret)),
+          screen: image.toString("base64"),
+        },
+        `192.0.2.${++address}`,
+      );
+    const cancel = (deviceId: string, secret: string, address?: string) =>
+      post("/devices/enrollments/cancel", { deviceId, secret }, address);
+    const rows = (deviceId: string) =>
+      db.deviceEnrollment.findMany({ where: { deviceId }, orderBy: { id: "asc" } });
+
+    it("answers 204 and removes the enrollment with its image, and only that one", async () => {
+      const deviceId = "e2e-enroll-cancel-1";
+      expect((await enrol(deviceId, "secret-a")).status).toBe(201);
+      expect((await enrol(deviceId, "secret-b")).status).toBe(201);
+      expect((await enrol("e2e-enroll-cancel-2", "secret-a")).status).toBe(201);
+
+      const cancelled = await cancel(deviceId, "secret-a");
+
+      expect(cancelled.status).toBe(204);
+      expect(await cancelled.text()).toBe("");
+      // Its code is in no row any more, so there is nothing to look up, see, claim or list
+      expect((await rows(deviceId)).map(r => r.secretHash)).toEqual([
+        sha256(Buffer.from("secret-b")),
+      ]);
+      expect(await rows("e2e-enroll-cancel-2")).toHaveLength(1);
+
+      const gone = await post("/devices/enrollments/poll", { deviceId, secret: "secret-a" });
+      expect(gone.status).toBe(404);
+      const other = await post("/devices/enrollments/poll", { deviceId, secret: "secret-b" });
+      expect(await other.json()).toEqual({ status: "pending" });
+      expect((await cancel(deviceId, "secret-a")).status).toBe(404);
+    });
+
+    it("answers 204 for a rejected enrollment and 409 for an approved one, which it keeps", async () => {
+      const deviceId = "e2e-enroll-cancel-3";
+      await enrol(deviceId, "secret-a");
+      await enrol(deviceId, "secret-b");
+      // As reject and claim leave the rows; both need a session, which no e2e request has
+      await db.deviceEnrollment.updateMany({
+        where: { deviceId, secretHash: sha256(Buffer.from("secret-a")) },
+        data: { status: "rejected", screen: null },
+      });
+      await db.deviceEnrollment.updateMany({
+        where: { deviceId, secretHash: sha256(Buffer.from("secret-b")) },
+        data: { status: "approved", screen: null },
+      });
+
+      expect((await cancel(deviceId, "secret-a")).status).toBe(204);
+      const approved = await cancel(deviceId, "secret-b");
+
+      expect(approved.status).toBe(409);
+      expect(await approved.json()).toEqual({
+        name: "ConflictError",
+        message: "Enrollment already approved",
+      });
+      expect((await rows(deviceId)).map(r => r.status)).toEqual(["approved"]);
+    });
+
+    it("answers the same 404 for an unknown device, a wrong secret and an expired enrollment", async () => {
+      const deviceId = "e2e-enroll-cancel-4";
+      await enrol(deviceId, "secret-a");
+
+      const unknown = await cancel("e2e-enroll-cancel-nobody", "secret-a");
+      const wrong = await cancel(deviceId, "secret-b");
+      expect(await rows(deviceId)).toHaveLength(1);
+      await db.deviceEnrollment.updateMany({
+        where: { deviceId },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+      const expired = await cancel(deviceId, "secret-a");
+
+      const answers = [];
+      for (const response of [unknown, wrong, expired]) {
+        answers.push([response.status, await response.text()]);
+      }
+      expect(answers[0]).toEqual([
+        404,
+        JSON.stringify({ name: "NotFoundError", message: "Enrollment not found" }),
+      ]);
+      expect(answers[1]).toEqual(answers[0]);
+      expect(answers[2]).toEqual(answers[0]);
+    });
+
+    it("answers 422 for a malformed request", async () => {
+      const response = await post("/devices/enrollments/cancel", {
+        deviceId: "e2e-enroll-cancel-5",
+      });
+      expect(response.status).toBe(422);
+    });
+
+    it("limits requests per client address, apart from its polls", async () => {
+      const deviceId = "e2e-enroll-cancel-6";
+      const from = "192.0.2.30";
+      await enrol(deviceId, "secret-a");
+
+      // 60 a minute are allowed for an address; the 61st is not
+      for (let i = 0; i < 60; i++) {
+        expect((await cancel(deviceId, "wrong", from)).status).toBe(404);
+      }
+      const limited = await cancel(deviceId, "secret-a", from);
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get("retry-after")).toMatch(/^\d+$/);
+      expect(await rows(deviceId)).toHaveLength(1);
+
+      // The address can still poll, and another address can cancel
+      const poll = await post(
+        "/devices/enrollments/poll",
+        { deviceId, secret: "secret-a" },
+        from,
+      );
+      expect(poll.status).toBe(200);
+      expect((await cancel(deviceId, "secret-a", "192.0.2.31")).status).toBe(204);
+    });
+  });
+
   it("answers 422 for a malformed request", async () => {
     const response = await post("/devices/enrollments", { deviceId: "e2e-enroll-2" });
     expect(response.status).toBe(422);

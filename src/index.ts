@@ -142,6 +142,7 @@ app.get("/devices", authenticated, Devices.List);
 // Before /devices/:id, which would take "enrollments" for a device id
 app.post("/devices/enrollments", Enrollments.createLimit, Enrollments.Create);
 app.post("/devices/enrollments/poll", Enrollments.pollLimit, Enrollments.Poll);
+app.post("/devices/enrollments/cancel", Enrollments.cancelLimit, Enrollments.Cancel);
 app.post("/devices/enrollments/claim", authenticated, Enrollments.userLimit, Enrollments.Claim);
 app.post("/devices/enrollments/reject", authenticated, Enrollments.userLimit, Enrollments.Reject);
 app.get("/devices/enrollments/lookup", authenticated, Enrollments.userLimit, Enrollments.Lookup);
