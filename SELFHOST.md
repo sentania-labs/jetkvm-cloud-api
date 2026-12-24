@@ -103,6 +103,18 @@ user can tell which device a code belongs to before claiming it.
   also removes the device's other enrollments.
 - It has no setting. It needs 0003, and so 0002.
 
+`0005-feat-devices-withdraw-a-pending-enrollment.patch` lets a device that
+gives up withdraw its enrollment, so its code stops answering at once and not
+only when it expires.
+
+- `POST /devices/enrollments/cancel` takes `{ deviceId, secret }`, as poll
+  does, and needs no session. A pending or rejected enrollment is deleted,
+  with its screen image, and the answer is `204`; an approved one is kept and
+  answers `409`, as its token is the device's to collect by polling. The
+  device's other enrollments stay.
+- An address can cancel 60 times a minute, counted apart from its polls.
+- It has no setting. It needs 0004, and so 0003 and 0002.
+
 To check a patch against a new `dev` or new PR heads, run
 `bash .github/selfhost/merge-prs.sh /tmp/inputs.txt` in a clean throwaway clone
 of the fork: it leaves the merged and patched tree checked out. To change the
@@ -113,8 +125,9 @@ Without 0001, upstream ignores `UI_DEFAULT_VERSION`; without 0002, the
 `/devices/enrollments` routes are gone and the migration is not applied;
 without 0003, enrollments live 15 minutes whatever `ENROLLMENT_TTL_SECONDS`
 says; without 0004, `screen` in a request is ignored, and the lookup and
-screen routes and the second migration are gone. A patch that another needs
-goes only together with that other one.
+screen routes and the second migration are gone; without 0005, the cancel
+route is gone and a withdrawn enrollment stays until it expires. A patch that
+another needs goes only together with that other one.
 
 ## Retiring it
 
