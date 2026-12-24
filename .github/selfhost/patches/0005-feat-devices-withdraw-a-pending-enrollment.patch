@@ -1,0 +1,677 @@
+From 22197b59e81069ea5a3161656938a11a9467b92b Mon Sep 17 00:00:00 2001
+From: sentania <scottb@sentania.net>
+Date: Wed, 23 Dec 2026 23:06:24 -0600
+Subject: [PATCH] feat(devices): let a device withdraw its pending enrollment
+
+A device that cancelled its enrollment locally left the row pending in the
+cloud until it expired, so a signed-in user could still look the code up, see
+it in the pending list and approve a device that had stopped polling.
+
+POST /devices/enrollments/cancel takes { deviceId, secret }, validated and
+checked like a poll. A pending or rejected enrollment is deleted with its
+screen image and the answer is 204. An approved one is kept and answers 409,
+since its token is the device's to collect by polling. An unknown device, a
+wrong secret and an expired enrollment answer the same 404 as a poll. The
+device's other enrollments are not touched.
+
+The route has a limiter of its own with the numbers of poll, 60 a minute per
+client address, so the polls of the devices behind one address cannot keep
+one of them from cancelling.
+---
+ README.md                      |   3 +-
+ e2e/enrollments.test.ts        | 131 +++++++++++++++++++
+ src/enrollments.ts             |  63 ++++++++--
+ src/index.ts                   |   1 +
+ test/enrollment-routes.test.ts | 103 +++++++++++++++
+ test/enrollments.test.ts       | 222 +++++++++++++++++++++++++++++++++
+ 6 files changed, 514 insertions(+), 9 deletions(-)
+
+diff --git a/README.md b/README.md
+index 18350a1..d293a83 100644
+--- a/README.md
++++ b/README.md
+@@ -81,6 +81,7 @@ A device with no browser can ask to be enrolled. It shows a short user code, a s
+ | --- | --- | --- |
+ | `POST /devices/enrollments` | none | Body `{ deviceId, secretHash, screen? }`, the hash being the hex SHA-256 of the device's secret and `screen` a base64 JPEG of at most 64 KiB. Answers `201 { userCode, expiresAt, interval }`; `409` if the device exists, `422` for a malformed body, `429` past 3 pending enrollments for the device or 10000 live enrollments in all. |
+ | `POST /devices/enrollments/poll` | none | Body `{ deviceId, secret }`. Answers `{ status: "pending" }`, then `{ status: "approved", secretToken, googleClientId, oidcIssuer, googleIdentity }` or `{ status: "rejected" }`. `googleClientId` and `oidcIssuer` are those of the cloud's login provider, as `POST /devices/token` answers them, and `googleIdentity` is `<googleClientId>:<googleId of the claiming user>`, the device's owner identity. The provider is discovered before the token is created, so an unreachable provider answers an error and loses nothing. The token is created on the first approved poll, and every later poll with the secret gets the same answer until the enrollment expires, so a device that lost the response can ask again. `404` for an unknown or expired enrollment or a wrong secret. |
++| `POST /devices/enrollments/cancel` | none | Body `{ deviceId, secret }`, as for poll. The device withdraws its enrollment: a pending or rejected one is deleted, with its screen image, and the answer is `204`. `409` if it is already approved, and the device should poll to collect its token; `404` as for poll; `422` for a malformed body. |
+ | `POST /devices/enrollments/claim` | session | Body `{ userCode, name? }`. Adds the device to the caller's account, removes the device's other enrollments and answers `{ deviceId, name }`; the same user repeating the claim gets the same answer. `404` for an unknown or expired code, or one another user already claimed; `409` if the device is adopted. |
+ | `POST /devices/enrollments/reject` | session | Body `{ userCode }`. Answers `204`; `404` as for claim. |
+ | `GET /devices/enrollments/lookup?userCode=` | session | What a pending code stands for, `{ deviceId, createdAt, expiresAt, hasScreen }`, without claiming it. `404` as for claim, and when the device has been adopted meanwhile. |
+@@ -88,7 +89,7 @@ A device with no browser can ask to be enrolled. It shows a short user code, a s
+ | `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`. |
+ | `GET /devices/enrollments` | session | The pending enrollments, `{ deviceId, userCode, createdAt, expiresAt, hasScreen }` each. `404` unless `ENROLLMENT_PENDING_LIST=true`. |
+ 
+-Enrollments expire after 15 minutes by default (an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim, reject, lookup and screen together per user, with `429`. A client address can ask for an enrollment 10 times a minute and 100 times per enrollment lifetime (15 minutes by default), so one address cannot fill the 10000 live enrollments on its own.
++Enrollments expire after 15 minutes by default (an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). A device that gives up tells the cloud with cancel, so its code stops answering lookup, screen, claim and the pending list at once, not only when it expires; its other enrollments, made with other secrets, stay. Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim, reject, lookup and screen together per user, with `429`. Poll and cancel each allow 60 requests a minute per client address, counted apart, so the polls of the devices behind one address do not keep one of them from cancelling. A client address can ask for an enrollment 10 times a minute and 100 times per enrollment lifetime (15 minutes by default), so one address cannot fill the 10000 live enrollments on its own.
+ 
+ - The address is the one named by `REAL_IP_HEADER`, as for the device WebSocket. Behind a reverse proxy, set it to a header the proxy sets itself and overwrites on every request; without it every client shares the proxy's address and one budget, and a header the client can set makes the limit meaningless.
+ - The limits are per process. The counts are kept in memory (up to 10000 keys per limiter), so with several instances each one limits on its own, and a restart clears them.
+diff --git a/e2e/enrollments.test.ts b/e2e/enrollments.test.ts
+index d490365..3f977d6 100644
+--- a/e2e/enrollments.test.ts
++++ b/e2e/enrollments.test.ts
+@@ -118,6 +118,137 @@ describe("device enrollment", () => {
+     expect(await db.deviceEnrollment.count({ where: { deviceId: "e2e-enroll-6" } })).toBe(0);
+   });
+ 
++  describe("a device that withdraws its enrollment", () => {
++    const image = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(100, 7)]);
++    // Each from an address of its own: an address may ask 10 times a minute
++    let address = 100;
++    const enrol = (deviceId: string, secret: string) =>
++      post(
++        "/devices/enrollments",
++        {
++          deviceId,
++          secretHash: sha256(Buffer.from(secret)),
++          screen: image.toString("base64"),
++        },
++        `192.0.2.${++address}`,
++      );
++    const cancel = (deviceId: string, secret: string, address?: string) =>
++      post("/devices/enrollments/cancel", { deviceId, secret }, address);
++    const rows = (deviceId: string) =>
++      db.deviceEnrollment.findMany({ where: { deviceId }, orderBy: { id: "asc" } });
++
++    it("answers 204 and removes the enrollment with its image, and only that one", async () => {
++      const deviceId = "e2e-enroll-cancel-1";
++      expect((await enrol(deviceId, "secret-a")).status).toBe(201);
++      expect((await enrol(deviceId, "secret-b")).status).toBe(201);
++      expect((await enrol("e2e-enroll-cancel-2", "secret-a")).status).toBe(201);
++
++      const cancelled = await cancel(deviceId, "secret-a");
++
++      expect(cancelled.status).toBe(204);
++      expect(await cancelled.text()).toBe("");
++      // Its code is in no row any more, so there is nothing to look up, see, claim or list
++      expect((await rows(deviceId)).map(r => r.secretHash)).toEqual([
++        sha256(Buffer.from("secret-b")),
++      ]);
++      expect(await rows("e2e-enroll-cancel-2")).toHaveLength(1);
++
++      const gone = await post("/devices/enrollments/poll", { deviceId, secret: "secret-a" });
++      expect(gone.status).toBe(404);
++      const other = await post("/devices/enrollments/poll", { deviceId, secret: "secret-b" });
++      expect(await other.json()).toEqual({ status: "pending" });
++      expect((await cancel(deviceId, "secret-a")).status).toBe(404);
++    });
++
++    it("answers 204 for a rejected enrollment and 409 for an approved one, which it keeps", async () => {
++      const deviceId = "e2e-enroll-cancel-3";
++      const rejected = await (await enrol(deviceId, "secret-a")).json();
++      const claimed = await (await enrol(deviceId, "secret-b")).json();
++      // Rejected and claimed by a user signed in at the login provider
++      const { cookie } = await signIn({ sub: "e2e-enroll-user", email: "enroll@e2e.test" });
++      const as = (path: string, userCode: string) =>
++        api(`/devices/enrollments/${path}`, {
++          method: "POST",
++          headers: { "content-type": "application/json", cookie },
++          body: JSON.stringify({ userCode }),
++        });
++
++      try {
++        expect((await as("reject", rejected.userCode)).status).toBe(204);
++        // Before the claim, which removes the device's other enrollments
++        expect((await cancel(deviceId, "secret-a")).status).toBe(204);
++        expect((await as("claim", claimed.userCode)).status).toBe(200);
++        const approved = await cancel(deviceId, "secret-b");
++
++        expect(approved.status).toBe(409);
++        expect(await approved.json()).toEqual({
++          name: "ConflictError",
++          message: "Enrollment already approved",
++        });
++        expect((await rows(deviceId)).map(r => r.status)).toEqual(["approved"]);
++      } finally {
++        // The claim made the device, which would keep its user from being removed
++        await db.device.deleteMany({ where: { id: deviceId } });
++      }
++    });
++
++    it("answers the same 404 for an unknown device, a wrong secret and an expired enrollment", async () => {
++      const deviceId = "e2e-enroll-cancel-4";
++      await enrol(deviceId, "secret-a");
++
++      const unknown = await cancel("e2e-enroll-cancel-nobody", "secret-a");
++      const wrong = await cancel(deviceId, "secret-b");
++      expect(await rows(deviceId)).toHaveLength(1);
++      await db.deviceEnrollment.updateMany({
++        where: { deviceId },
++        data: { expiresAt: new Date(Date.now() - 1000) },
++      });
++      const expired = await cancel(deviceId, "secret-a");
++
++      const answers = [];
++      for (const response of [unknown, wrong, expired]) {
++        answers.push([response.status, await response.text()]);
++      }
++      expect(answers[0]).toEqual([
++        404,
++        JSON.stringify({ name: "NotFoundError", message: "Enrollment not found" }),
++      ]);
++      expect(answers[1]).toEqual(answers[0]);
++      expect(answers[2]).toEqual(answers[0]);
++    });
++
++    it("answers 422 for a malformed request", async () => {
++      const response = await post("/devices/enrollments/cancel", {
++        deviceId: "e2e-enroll-cancel-5",
++      });
++      expect(response.status).toBe(422);
++    });
++
++    it("limits requests per client address, apart from its polls", async () => {
++      const deviceId = "e2e-enroll-cancel-6";
++      const from = "192.0.2.30";
++      await enrol(deviceId, "secret-a");
++
++      // 60 a minute are allowed for an address; the 61st is not
++      for (let i = 0; i < 60; i++) {
++        expect((await cancel(deviceId, "wrong", from)).status).toBe(404);
++      }
++      const limited = await cancel(deviceId, "secret-a", from);
++      expect(limited.status).toBe(429);
++      expect(limited.headers.get("retry-after")).toMatch(/^\d+$/);
++      expect(await rows(deviceId)).toHaveLength(1);
++
++      // The address can still poll, and another address can cancel
++      const poll = await post(
++        "/devices/enrollments/poll",
++        { deviceId, secret: "secret-a" },
++        from,
++      );
++      expect(poll.status).toBe(200);
++      expect((await cancel(deviceId, "secret-a", "192.0.2.31")).status).toBe(204);
++    });
++  });
++
+   it("answers 422 for a malformed request", async () => {
+     const response = await post("/devices/enrollments", { deviceId: "e2e-enroll-2" });
+     expect(response.status).toBe(422);
+diff --git a/src/enrollments.ts b/src/enrollments.ts
+index 452282b..044308e 100644
+--- a/src/enrollments.ts
++++ b/src/enrollments.ts
+@@ -85,6 +85,13 @@ export const pollLimit = rateLimit({
+   max: 60,
+   key: req => clientAddress(req),
+ });
++// A budget of its own, so that the polls of the devices behind an address
++// cannot keep one of them from withdrawing
++export const cancelLimit = rateLimit({
++  windowMs: 60_000,
++  max: 60,
++  key: req => clientAddress(req),
++});
+ // Guessing a code means calling claim, reject, lookup or screen, so they share
+ // one budget
+ export const userLimit = rateLimit({
+@@ -264,8 +271,16 @@ export const Create = async (req: express.Request, res: express.Response) => {
+   }
+ };
+ 
+-export const Poll = async (req: express.Request, res: express.Response) => {
+-  const { deviceId, secret } = (req.body ?? {}) as Record<string, unknown>;
++// Unknown device, wrong secret and expired enrollment all answer the same
++const notFound = () => new NotFoundError("Enrollment not found");
++
++/**
++ * The enrollment of the device in the body that was made with the secret in
++ * the body, whatever its status and expired or not. The secret is hashed and
++ * compared with every stored hash of the device in constant time.
++ */
++const findBySecret = async (body: unknown) => {
++  const { deviceId, secret } = (body ?? {}) as Record<string, unknown>;
+   if (
+     typeof deviceId !== "string" ||
+     !deviceId ||
+@@ -277,9 +292,6 @@ export const Poll = async (req: express.Request, res: express.Response) => {
+     throw new UnprocessableEntityError("Invalid secret in body");
+   }
+ 
+-  // Unknown device, wrong secret and expired enrollment all answer the same
+-  const notFound = () => new NotFoundError("Enrollment not found");
+-
+   const secretHash = hashSecret(secret);
+   const candidates = await prisma.deviceEnrollment.findMany({
+     where: { deviceId },
+@@ -290,6 +302,15 @@ export const Poll = async (req: express.Request, res: express.Response) => {
+     undefined,
+   );
+   if (!match) throw notFound();
++  return { deviceId, id: match.id };
++};
++
++const deleteIfExpired = (tx: Prisma.TransactionClient, id: bigint) =>
++  tx.$executeRaw`
++    DELETE FROM "DeviceEnrollment" WHERE "id" = ${id} AND "expiresAt" <= ${DB_NOW}`;
++
++export const Poll = async (req: express.Request, res: express.Response) => {
++  const { deviceId, id } = await findBySecret(req.body);
+ 
+   // Discover the provider first, so that a failure does not create the token.
+   const { issuer, clientId } = await oidcProvider();
+@@ -297,10 +318,9 @@ export const Poll = async (req: express.Request, res: express.Response) => {
+   // The answer is decided on the locked row, so a claim, a poll or the
+   // expiry that runs at the same time cannot change it half way
+   const answer = await prisma.$transaction(async tx => {
+-    const enrollment = await lockLive(tx, Prisma.sql`"id" = ${match.id}`);
++    const enrollment = await lockLive(tx, Prisma.sql`"id" = ${id}`);
+     if (!enrollment) {
+-      await tx.$executeRaw`
+-        DELETE FROM "DeviceEnrollment" WHERE "id" = ${match.id} AND "expiresAt" <= ${DB_NOW}`;
++      await deleteIfExpired(tx, id);
+       return null;
+     }
+ 
+@@ -341,6 +361,33 @@ export const Poll = async (req: express.Request, res: express.Response) => {
+   return res.json(answer);
+ };
+ 
++/**
++ * The device gave up: its enrollment is removed, image and all, so nobody can
++ * look it up or approve it any more. An approved one stays, because its Device
++ * row exists and the token is the device's to collect.
++ */
++export const Cancel = async (req: express.Request, res: express.Response) => {
++  const { id } = await findBySecret(req.body);
++
++  // Decided on the locked row, as a poll is: a claim that runs at the same
++  // time either finds the row gone or has approved it before this reads it
++  const cancelled = await prisma.$transaction(async tx => {
++    const enrollment = await lockLive(tx, Prisma.sql`"id" = ${id}`);
++    if (!enrollment) {
++      await deleteIfExpired(tx, id);
++      return null;
++    }
++    if (enrollment.status === "approved") return false;
++
++    await tx.deviceEnrollment.deleteMany({ where: { id: enrollment.id } });
++    return true;
++  });
++  if (cancelled === null) throw notFound();
++  if (!cancelled) throw new ConflictError("Enrollment already approved");
++
++  return res.status(204).send();
++};
++
+ export const Claim = async (req: express.Request, res: express.Response) => {
+   const { sub } = jose.decodeJwt(req.session?.id_token);
+   if (!sub) throw new UnauthorizedError("Missing sub in token");
+diff --git a/src/index.ts b/src/index.ts
+index d69799d..9d40ba8 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -156,6 +156,7 @@ app.get("/devices", authenticated, Devices.List);
+ // Before /devices/:id, which would take "enrollments" for a device id
+ app.post("/devices/enrollments", Enrollments.createLimit, Enrollments.Create);
+ app.post("/devices/enrollments/poll", Enrollments.pollLimit, Enrollments.Poll);
++app.post("/devices/enrollments/cancel", Enrollments.cancelLimit, Enrollments.Cancel);
+ app.post("/devices/enrollments/claim", authenticated, Enrollments.userLimit, Enrollments.Claim);
+ app.post("/devices/enrollments/reject", authenticated, Enrollments.userLimit, Enrollments.Reject);
+ app.get("/devices/enrollments/lookup", authenticated, Enrollments.userLimit, Enrollments.Lookup);
+diff --git a/test/enrollment-routes.test.ts b/test/enrollment-routes.test.ts
+index b0422e6..25f3e6d 100644
+--- a/test/enrollment-routes.test.ts
++++ b/test/enrollment-routes.test.ts
+@@ -212,6 +212,109 @@ describe("enrollment routes", () => {
+     expect(Buffer.from(await served.arrayBuffer()).equals(image)).toBe(true);
+   });
+ 
++  describe("POST cancel", () => {
++    const cancel = (deviceId: string, secret = deviceId, address = "198.51.100.1") =>
++      fetch(`${apiUrl}/devices/enrollments/cancel`, {
++        method: "POST",
++        headers: { "content-type": "application/json", "x-real-ip": address },
++        body: JSON.stringify({ deviceId, secret }),
++      });
++
++    it("needs no session, answers 204 with no body, and the code is gone for a signed-in user", async () => {
++      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
++      await testPrisma.user.create({ data: { googleId: `${USER_PREFIX}owner` } });
++      try {
++        const deviceId = `${DEVICE_PREFIX}withdrawn`;
++        const { userCode } = await (await enrol(deviceId, jpeg(3000))).json();
++        const kept = await (await enrol(`${DEVICE_PREFIX}kept`)).json();
++        expect((await as("owner", "GET", `screen?userCode=${userCode}`)).status).toBe(200);
++
++        const cancelled = await cancel(deviceId);
++
++        expect(cancelled.status).toBe(204);
++        expect(await cancelled.text()).toBe("");
++        expect((await as("owner", "GET", `lookup?userCode=${userCode}`)).status).toBe(404);
++        expect((await as("owner", "GET", `screen?userCode=${userCode}`)).status).toBe(404);
++        const list = await (await as("owner", "GET", "")).json();
++        expect(
++          list
++            .filter((e: { deviceId: string }) => e.deviceId.startsWith(DEVICE_PREFIX))
++            .map((e: { userCode: string }) => e.userCode),
++        ).toEqual([kept.userCode]);
++        expect((await as("owner", "POST", "claim", { userCode })).status).toBe(404);
++        expect(await testPrisma.device.count({ where: { id: deviceId } })).toBe(0);
++      } finally {
++        vi.stubEnv("ENROLLMENT_PENDING_LIST", undefined);
++        await testPrisma.user.deleteMany({ where: { googleId: { startsWith: USER_PREFIX } } });
++      }
++    });
++
++    it("answers 409 in the error shape for a claimed code, and 404 for a wrong secret", async () => {
++      await testPrisma.user.create({ data: { googleId: `${USER_PREFIX}owner` } });
++      const deviceId = `${DEVICE_PREFIX}claimed`;
++      try {
++        const { userCode } = await (await enrol(deviceId)).json();
++
++        const wrong = await cancel(deviceId, "wrong");
++        expect(wrong.status).toBe(404);
++        expect(await wrong.json()).toMatchObject({
++          name: "NotFoundError",
++          message: "Enrollment not found",
++        });
++
++        expect((await as("owner", "POST", "claim", { userCode })).status).toBe(200);
++        const approved = await cancel(deviceId);
++        expect(approved.status).toBe(409);
++        expect(await approved.json()).toMatchObject({
++          name: "ConflictError",
++          message: "Enrollment already approved",
++        });
++        expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(1);
++      } finally {
++        await testPrisma.device.deleteMany({ where: { id: { startsWith: DEVICE_PREFIX } } });
++        await testPrisma.user.deleteMany({ where: { googleId: { startsWith: USER_PREFIX } } });
++      }
++    });
++
++    it("answers 422 for a malformed body and is not taken for a device id", async () => {
++      const response = await fetch(`${apiUrl}/devices/enrollments/cancel`, {
++        method: "POST",
++        headers: { "content-type": "application/json", "x-real-ip": "198.51.100.2" },
++        body: JSON.stringify({ deviceId: `${DEVICE_PREFIX}malformed` }),
++      });
++
++      expect(response.status).toBe(422);
++      expect((await response.json()).message).toBe("Invalid secret in body");
++    });
++
++    it("allows 60 a minute per client address, apart from the polls of that address", async () => {
++      const poll = (address: string) =>
++        fetch(`${apiUrl}/devices/enrollments/poll`, {
++          method: "POST",
++          headers: { "content-type": "application/json", "x-real-ip": address },
++          body: JSON.stringify({ deviceId: `${DEVICE_PREFIX}nobody`, secret: "s" }),
++        });
++      const from = "198.51.100.60";
++      // The polls of an address use up their own budget
++      for (let i = 0; i < 60; i++) expect((await poll(from)).status).toBe(404);
++      expect((await poll(from)).status).toBe(429);
++
++      for (let i = 0; i < 60; i++) {
++        expect((await cancel(`${DEVICE_PREFIX}nobody`, "s", from)).status).toBe(404);
++      }
++      const limited = await cancel(`${DEVICE_PREFIX}nobody`, "s", from);
++      expect(limited.status).toBe(429);
++      expect(limited.headers.get("retry-after")).toMatch(/^\d+$/);
++
++      // A refused request removes nothing, and another address is not held up
++      const deviceId = `${DEVICE_PREFIX}limited`;
++      await enrol(deviceId);
++      expect((await cancel(deviceId, deviceId, from)).status).toBe(429);
++      expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(1);
++      expect((await cancel(deviceId, deviceId, "198.51.100.61")).status).toBe(204);
++    });
++  });
++
+   it.each(["lookup", "screen"])("GET %s answers 401 without a session", async path => {
+     const response = await fetch(
+       `${apiUrl}/devices/enrollments/${path}?userCode=BCDF-GHJK`,
+diff --git a/test/enrollments.test.ts b/test/enrollments.test.ts
+index 7667caf..ada1788 100644
+--- a/test/enrollments.test.ts
++++ b/test/enrollments.test.ts
+@@ -14,6 +14,7 @@ vi.mock("../src/auth", () => ({
+ }));
+ 
+ const {
++  Cancel,
+   Claim,
+   Create,
+   List,
+@@ -104,6 +105,8 @@ const create = (body: Record<string, unknown> = {}) =>
+   call(Create, bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH, ...body }));
+ const poll = (body: Record<string, unknown> = {}) =>
+   call(Poll, bodyRequest({ deviceId: DEVICE_ID, secret: SECRET, ...body }));
++const cancel = (body: Record<string, unknown> = {}) =>
++  call(Cancel, bodyRequest({ deviceId: DEVICE_ID, secret: SECRET, ...body }));
+ const claim = (body: unknown, sub?: string) => call(Claim, sessionRequest(body, sub));
+ const lookup = (userCode: unknown) => call(Lookup, queryRequest({ userCode }));
+ const screen = (userCode: unknown) => call(Screen, queryRequest({ userCode }));
+@@ -589,6 +592,225 @@ describe("device enrollment", () => {
+     });
+   });
+ 
++  describe("POST /devices/enrollments/cancel", () => {
++    const OTHER_SECRET = "enrollments-test-other-secret";
++    const otherHash = createHash("sha256").update(OTHER_SECRET).digest("hex");
++    const rows = (deviceId = DEVICE_ID) =>
++      testPrisma.deviceEnrollment.findMany({ where: { deviceId } });
++
++    it("answers 204 and removes a pending enrollment with its screen image", async () => {
++      await create({ screen: jpeg().toString("base64") });
++
++      const res = await cancel();
++
++      expect(res._status).toBe(204);
++      expect(res._json).toBeNull();
++      expect(await rows()).toEqual([]);
++    });
++
++    it("leaves nothing of a cancelled code to look up, see, claim, reject, list or poll", async () => {
++      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
++      const code = (await create({ screen: jpeg().toString("base64") }))._json.userCode;
++      expect((await lookup(code))._status).toBe(200);
++      expect((await screen(code))._status).toBe(200);
++
++      await cancel();
++
++      await rejection(lookup(code), 404);
++      await rejection(screen(code), 404);
++      await rejection(claim({ userCode: code }), 404);
++      await rejection(call(Reject, sessionRequest({ userCode: code })), 404);
++      const listed = (await call(List, sessionRequest(undefined)))._json;
++      expect(listed.filter((e: any) => e.deviceId === DEVICE_ID)).toEqual([]);
++      await rejection(poll(), 404);
++      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
++    });
++
++    it("answers 204 and removes a rejected enrollment", async () => {
++      await call(Reject, sessionRequest({ userCode: await enrol() }));
++
++      expect((await cancel())._status).toBe(204);
++      expect(await rows()).toEqual([]);
++    });
++
++    it("answers 409 for an approved enrollment and keeps it for the device to collect", async () => {
++      await claim({ userCode: await enrol() });
++
++      const error = await cancel().catch(e => e);
++
++      expect(error).toMatchObject({
++        status: 409,
++        name: "ConflictError",
++        message: "Enrollment already approved",
++      });
++      expect((await rows()).map(r => r.status)).toEqual(["approved"]);
++      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(1);
++      expect((await poll())._json.status).toBe("approved");
++    });
++
++    it("answers 404, and the same, for an unknown device, a wrong secret and an expired enrollment", async () => {
++      await enrol();
++      const errors: unknown[] = [];
++      for (const body of [
++        { deviceId: "enrollments-test-unknown" },
++        { secret: "wrong" },
++      ]) {
++        errors.push(await cancel(body).catch(e => e));
++      }
++      // Neither removed anything
++      expect((await rows()).map(r => r.status)).toEqual(["pending"]);
++
++      await testPrisma.deviceEnrollment.updateMany({
++        where: { deviceId: DEVICE_ID },
++        data: { expiresAt: new Date(Date.now() - 1000) },
++      });
++      errors.push(await cancel().catch(e => e));
++
++      for (const error of errors) expect(error).toMatchObject({ status: 404 });
++      expect(new Set(errors.map(e => (e as Error).message)).size).toBe(1);
++      // The same answer a poll gives
++      expect((errors[0] as Error).message).toBe(
++        ((await poll({ secret: "wrong" }).catch(e => e)) as Error).message,
++      );
++    });
++
++    it("answers 404 when it is repeated", async () => {
++      await enrol();
++      await cancel();
++
++      await rejection(cancel(), 404);
++    });
++
++    it("answers 404 for the hash of the secret in place of the secret", async () => {
++      await enrol();
++
++      await rejection(cancel({ secret: SECRET_HASH }), 404);
++      expect(await rows()).toHaveLength(1);
++    });
++
++    it("leaves the device's other enrollments, and those of other devices, as they were", async () => {
++      const first = await create({ screen: jpeg().toString("base64") });
++      const second = await create({
++        secretHash: otherHash,
++        screen: jpeg().toString("base64"),
++      });
++      const decided = await create({ secretHash: "c".repeat(64) });
++      await call(Reject, sessionRequest({ userCode: decided._json.userCode }));
++      // Another device that happens to use the same secret
++      const unrelated = await create({ deviceId: "enrollments-test-unrelated" });
++
++      expect((await cancel())._status).toBe(204);
++
++      expect(
++        (await rows()).map(r => [r.secretHash, r.status]).sort(),
++      ).toEqual([
++        ["c".repeat(64), "rejected"],
++        [otherHash, "pending"],
++      ].sort());
++      await rejection(lookup(first._json.userCode), 404);
++      expect((await lookup(second._json.userCode))._json.hasScreen).toBe(true);
++      expect((await screen(second._json.userCode))._status).toBe(200);
++      expect((await poll({ secret: OTHER_SECRET }))._json).toEqual({ status: "pending" });
++      expect((await lookup(unrelated._json.userCode))._status).toBe(200);
++      expect(await rows("enrollments-test-unrelated")).toHaveLength(1);
++
++      // The other code can still be claimed
++      expect((await claim({ userCode: second._json.userCode }))._status).toBe(200);
++    });
++
++    it("lets the device ask again with the same secret, under a new code", async () => {
++      const code = await enrol();
++      await cancel();
++
++      const again = await create();
++
++      expect(again._status).toBe(201);
++      expect(again._json.userCode).not.toBe(code);
++      await rejection(lookup(code), 404);
++    });
++
++    it("frees a place under the cap of pending enrollments per device", async () => {
++      await create();
++      await create({ secretHash: "a".repeat(64) });
++      await create({ secretHash: "b".repeat(64) });
++      await rejection(create({ secretHash: "c".repeat(64) }), 429);
++
++      await cancel();
++
++      expect((await create({ secretHash: "c".repeat(64) }))._status).toBe(201);
++    });
++
++    it("lets a claim made at the same moment either win or find nothing, never both", async () => {
++      const code = await enrol();
++
++      const [cancelled, claimed] = await Promise.allSettled([
++        cancel(),
++        claim({ userCode: code }),
++      ]);
++
++      const devices = await testPrisma.device.count({ where: { id: DEVICE_ID } });
++      if (cancelled.status === "fulfilled") {
++        expect(claimed).toMatchObject({ status: "rejected", reason: { status: 404 } });
++        expect(devices).toBe(0);
++        expect(await rows()).toEqual([]);
++      } else {
++        expect(cancelled.reason).toMatchObject({ status: 409 });
++        expect(claimed.status).toBe("fulfilled");
++        expect(devices).toBe(1);
++        expect((await poll())._json.status).toBe("approved");
++      }
++    });
++
++    it("answers 409 when the claim went through while the cancel waited for the row", async () => {
++      const code = await enrol();
++      let cancelling!: Promise<unknown>;
++      await testPrisma.$transaction(async tx => {
++        await tx.$queryRaw`SELECT 1 FROM "DeviceEnrollment" WHERE "deviceId" = ${DEVICE_ID} FOR UPDATE`;
++        cancelling = cancel().catch(e => e);
++        await new Promise(resolve => setTimeout(resolve, 500));
++        // What a claim does to the row, committed while the cancel waits
++        await tx.deviceEnrollment.updateMany({
++          where: { deviceId: DEVICE_ID },
++          data: { status: "approved" },
++        });
++      });
++
++      expect(await cancelling).toMatchObject({ status: 409 });
++      expect((await rows()).map(r => [r.status, r.userCode])).toEqual([
++        ["approved", code.replace("-", "")],
++      ]);
++    });
++
++    it("answers 404 for an enrollment that expires while the cancel waits for the row", async () => {
++      await enrol();
++      await testPrisma.deviceEnrollment.updateMany({
++        where: { deviceId: DEVICE_ID },
++        data: { expiresAt: new Date(Date.now() + 1000) },
++      });
++
++      await rejection(
++        whileRowIsLocked(DEVICE_ID, 1500, () => cancel()),
++        404,
++      );
++      expect(await rows()).toEqual([]);
++    });
++
++    it.each([
++      ["no body", undefined],
++      ["no deviceId", { secret: SECRET }],
++      ["an empty deviceId", { deviceId: "", secret: SECRET }],
++      ["a very long deviceId", { deviceId: "d".repeat(129), secret: SECRET }],
++      ["no secret", { deviceId: DEVICE_ID }],
++      ["a secret that is not a string", { deviceId: DEVICE_ID, secret: 7 }],
++      ["a very long secret", { deviceId: DEVICE_ID, secret: "s".repeat(257) }],
++    ])("answers 422 for %s and removes nothing", async (_label, body) => {
++      await enrol();
++
++      await rejection(call(Cancel, bodyRequest(body)), 422);
++      expect(await rows()).toHaveLength(1);
++    });
++  });
++
+   describe("POST /devices/enrollments/claim", () => {
+     it("makes the device the caller's and approves the enrollment", async () => {
+       const code = await enrol();
+-- 
+2.53.0
+
