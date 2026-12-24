@@ -14,6 +14,7 @@ vi.mock("../src/auth", () => ({
 }));
 
 const {
+  Cancel,
   Claim,
   Create,
   List,
@@ -104,6 +105,8 @@ const create = (body: Record<string, unknown> = {}) =>
   call(Create, bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH, ...body }));
 const poll = (body: Record<string, unknown> = {}) =>
   call(Poll, bodyRequest({ deviceId: DEVICE_ID, secret: SECRET, ...body }));
+const cancel = (body: Record<string, unknown> = {}) =>
+  call(Cancel, bodyRequest({ deviceId: DEVICE_ID, secret: SECRET, ...body }));
 const claim = (body: unknown, sub?: string) => call(Claim, sessionRequest(body, sub));
 const lookup = (userCode: unknown) => call(Lookup, queryRequest({ userCode }));
 const screen = (userCode: unknown) => call(Screen, queryRequest({ userCode }));
@@ -586,6 +589,225 @@ describe("device enrollment", () => {
       ["a very long secret", { deviceId: DEVICE_ID, secret: "s".repeat(257) }],
     ])("answers 422 for %s", async (_label, body) => {
       await rejection(call(Poll, bodyRequest(body)), 422);
+    });
+  });
+
+  describe("POST /devices/enrollments/cancel", () => {
+    const OTHER_SECRET = "enrollments-test-other-secret";
+    const otherHash = createHash("sha256").update(OTHER_SECRET).digest("hex");
+    const rows = (deviceId = DEVICE_ID) =>
+      testPrisma.deviceEnrollment.findMany({ where: { deviceId } });
+
+    it("answers 204 and removes a pending enrollment with its screen image", async () => {
+      await create({ screen: jpeg().toString("base64") });
+
+      const res = await cancel();
+
+      expect(res._status).toBe(204);
+      expect(res._json).toBeNull();
+      expect(await rows()).toEqual([]);
+    });
+
+    it("leaves nothing of a cancelled code to look up, see, claim, reject, list or poll", async () => {
+      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
+      const code = (await create({ screen: jpeg().toString("base64") }))._json.userCode;
+      expect((await lookup(code))._status).toBe(200);
+      expect((await screen(code))._status).toBe(200);
+
+      await cancel();
+
+      await rejection(lookup(code), 404);
+      await rejection(screen(code), 404);
+      await rejection(claim({ userCode: code }), 404);
+      await rejection(call(Reject, sessionRequest({ userCode: code })), 404);
+      const listed = (await call(List, sessionRequest(undefined)))._json;
+      expect(listed.filter((e: any) => e.deviceId === DEVICE_ID)).toEqual([]);
+      await rejection(poll(), 404);
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+    });
+
+    it("answers 204 and removes a rejected enrollment", async () => {
+      await call(Reject, sessionRequest({ userCode: await enrol() }));
+
+      expect((await cancel())._status).toBe(204);
+      expect(await rows()).toEqual([]);
+    });
+
+    it("answers 409 for an approved enrollment and keeps it for the device to collect", async () => {
+      await claim({ userCode: await enrol() });
+
+      const error = await cancel().catch(e => e);
+
+      expect(error).toMatchObject({
+        status: 409,
+        name: "ConflictError",
+        message: "Enrollment already approved",
+      });
+      expect((await rows()).map(r => r.status)).toEqual(["approved"]);
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(1);
+      expect((await poll())._json.status).toBe("approved");
+    });
+
+    it("answers 404, and the same, for an unknown device, a wrong secret and an expired enrollment", async () => {
+      await enrol();
+      const errors: unknown[] = [];
+      for (const body of [
+        { deviceId: "enrollments-test-unknown" },
+        { secret: "wrong" },
+      ]) {
+        errors.push(await cancel(body).catch(e => e));
+      }
+      // Neither removed anything
+      expect((await rows()).map(r => r.status)).toEqual(["pending"]);
+
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+      errors.push(await cancel().catch(e => e));
+
+      for (const error of errors) expect(error).toMatchObject({ status: 404 });
+      expect(new Set(errors.map(e => (e as Error).message)).size).toBe(1);
+      // The same answer a poll gives
+      expect((errors[0] as Error).message).toBe(
+        ((await poll({ secret: "wrong" }).catch(e => e)) as Error).message,
+      );
+    });
+
+    it("answers 404 when it is repeated", async () => {
+      await enrol();
+      await cancel();
+
+      await rejection(cancel(), 404);
+    });
+
+    it("answers 404 for the hash of the secret in place of the secret", async () => {
+      await enrol();
+
+      await rejection(cancel({ secret: SECRET_HASH }), 404);
+      expect(await rows()).toHaveLength(1);
+    });
+
+    it("leaves the device's other enrollments, and those of other devices, as they were", async () => {
+      const first = await create({ screen: jpeg().toString("base64") });
+      const second = await create({
+        secretHash: otherHash,
+        screen: jpeg().toString("base64"),
+      });
+      const decided = await create({ secretHash: "c".repeat(64) });
+      await call(Reject, sessionRequest({ userCode: decided._json.userCode }));
+      // Another device that happens to use the same secret
+      const unrelated = await create({ deviceId: "enrollments-test-unrelated" });
+
+      expect((await cancel())._status).toBe(204);
+
+      expect(
+        (await rows()).map(r => [r.secretHash, r.status]).sort(),
+      ).toEqual([
+        ["c".repeat(64), "rejected"],
+        [otherHash, "pending"],
+      ].sort());
+      await rejection(lookup(first._json.userCode), 404);
+      expect((await lookup(second._json.userCode))._json.hasScreen).toBe(true);
+      expect((await screen(second._json.userCode))._status).toBe(200);
+      expect((await poll({ secret: OTHER_SECRET }))._json).toEqual({ status: "pending" });
+      expect((await lookup(unrelated._json.userCode))._status).toBe(200);
+      expect(await rows("enrollments-test-unrelated")).toHaveLength(1);
+
+      // The other code can still be claimed
+      expect((await claim({ userCode: second._json.userCode }))._status).toBe(200);
+    });
+
+    it("lets the device ask again with the same secret, under a new code", async () => {
+      const code = await enrol();
+      await cancel();
+
+      const again = await create();
+
+      expect(again._status).toBe(201);
+      expect(again._json.userCode).not.toBe(code);
+      await rejection(lookup(code), 404);
+    });
+
+    it("frees a place under the cap of pending enrollments per device", async () => {
+      await create();
+      await create({ secretHash: "a".repeat(64) });
+      await create({ secretHash: "b".repeat(64) });
+      await rejection(create({ secretHash: "c".repeat(64) }), 429);
+
+      await cancel();
+
+      expect((await create({ secretHash: "c".repeat(64) }))._status).toBe(201);
+    });
+
+    it("lets a claim made at the same moment either win or find nothing, never both", async () => {
+      const code = await enrol();
+
+      const [cancelled, claimed] = await Promise.allSettled([
+        cancel(),
+        claim({ userCode: code }),
+      ]);
+
+      const devices = await testPrisma.device.count({ where: { id: DEVICE_ID } });
+      if (cancelled.status === "fulfilled") {
+        expect(claimed).toMatchObject({ status: "rejected", reason: { status: 404 } });
+        expect(devices).toBe(0);
+        expect(await rows()).toEqual([]);
+      } else {
+        expect(cancelled.reason).toMatchObject({ status: 409 });
+        expect(claimed.status).toBe("fulfilled");
+        expect(devices).toBe(1);
+        expect((await poll())._json.status).toBe("approved");
+      }
+    });
+
+    it("answers 409 when the claim went through while the cancel waited for the row", async () => {
+      const code = await enrol();
+      let cancelling!: Promise<unknown>;
+      await testPrisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT 1 FROM "DeviceEnrollment" WHERE "deviceId" = ${DEVICE_ID} FOR UPDATE`;
+        cancelling = cancel().catch(e => e);
+        await new Promise(resolve => setTimeout(resolve, 500));
+        // What a claim does to the row, committed while the cancel waits
+        await tx.deviceEnrollment.updateMany({
+          where: { deviceId: DEVICE_ID },
+          data: { status: "approved" },
+        });
+      });
+
+      expect(await cancelling).toMatchObject({ status: 409 });
+      expect((await rows()).map(r => [r.status, r.userCode])).toEqual([
+        ["approved", code.replace("-", "")],
+      ]);
+    });
+
+    it("answers 404 for an enrollment that expires while the cancel waits for the row", async () => {
+      await enrol();
+      await testPrisma.deviceEnrollment.updateMany({
+        where: { deviceId: DEVICE_ID },
+        data: { expiresAt: new Date(Date.now() + 1000) },
+      });
+
+      await rejection(
+        whileRowIsLocked(DEVICE_ID, 1500, () => cancel()),
+        404,
+      );
+      expect(await rows()).toEqual([]);
+    });
+
+    it.each([
+      ["no body", undefined],
+      ["no deviceId", { secret: SECRET }],
+      ["an empty deviceId", { deviceId: "", secret: SECRET }],
+      ["a very long deviceId", { deviceId: "d".repeat(129), secret: SECRET }],
+      ["no secret", { deviceId: DEVICE_ID }],
+      ["a secret that is not a string", { deviceId: DEVICE_ID, secret: 7 }],
+      ["a very long secret", { deviceId: DEVICE_ID, secret: "s".repeat(257) }],
+    ])("answers 422 for %s and removes nothing", async (_label, body) => {
+      await enrol();
+
+      await rejection(call(Cancel, bodyRequest(body)), 422);
+      expect(await rows()).toHaveLength(1);
     });
   });
 

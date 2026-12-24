@@ -212,6 +212,109 @@ describe("enrollment routes", () => {
     expect(Buffer.from(await served.arrayBuffer()).equals(image)).toBe(true);
   });
 
+  describe("POST cancel", () => {
+    const cancel = (deviceId: string, secret = deviceId, address = "198.51.100.1") =>
+      fetch(`${apiUrl}/devices/enrollments/cancel`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-real-ip": address },
+        body: JSON.stringify({ deviceId, secret }),
+      });
+
+    it("needs no session, answers 204 with no body, and the code is gone for a signed-in user", async () => {
+      vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
+      await testPrisma.user.create({ data: { googleId: `${USER_PREFIX}owner` } });
+      try {
+        const deviceId = `${DEVICE_PREFIX}withdrawn`;
+        const { userCode } = await (await enrol(deviceId, jpeg(3000))).json();
+        const kept = await (await enrol(`${DEVICE_PREFIX}kept`)).json();
+        expect((await as("owner", "GET", `screen?userCode=${userCode}`)).status).toBe(200);
+
+        const cancelled = await cancel(deviceId);
+
+        expect(cancelled.status).toBe(204);
+        expect(await cancelled.text()).toBe("");
+        expect((await as("owner", "GET", `lookup?userCode=${userCode}`)).status).toBe(404);
+        expect((await as("owner", "GET", `screen?userCode=${userCode}`)).status).toBe(404);
+        const list = await (await as("owner", "GET", "")).json();
+        expect(
+          list
+            .filter((e: { deviceId: string }) => e.deviceId.startsWith(DEVICE_PREFIX))
+            .map((e: { userCode: string }) => e.userCode),
+        ).toEqual([kept.userCode]);
+        expect((await as("owner", "POST", "claim", { userCode })).status).toBe(404);
+        expect(await testPrisma.device.count({ where: { id: deviceId } })).toBe(0);
+      } finally {
+        vi.stubEnv("ENROLLMENT_PENDING_LIST", undefined);
+        await testPrisma.user.deleteMany({ where: { googleId: { startsWith: USER_PREFIX } } });
+      }
+    });
+
+    it("answers 409 in the error shape for a claimed code, and 404 for a wrong secret", async () => {
+      await testPrisma.user.create({ data: { googleId: `${USER_PREFIX}owner` } });
+      const deviceId = `${DEVICE_PREFIX}claimed`;
+      try {
+        const { userCode } = await (await enrol(deviceId)).json();
+
+        const wrong = await cancel(deviceId, "wrong");
+        expect(wrong.status).toBe(404);
+        expect(await wrong.json()).toMatchObject({
+          name: "NotFoundError",
+          message: "Enrollment not found",
+        });
+
+        expect((await as("owner", "POST", "claim", { userCode })).status).toBe(200);
+        const approved = await cancel(deviceId);
+        expect(approved.status).toBe(409);
+        expect(await approved.json()).toMatchObject({
+          name: "ConflictError",
+          message: "Enrollment already approved",
+        });
+        expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(1);
+      } finally {
+        await testPrisma.device.deleteMany({ where: { id: { startsWith: DEVICE_PREFIX } } });
+        await testPrisma.user.deleteMany({ where: { googleId: { startsWith: USER_PREFIX } } });
+      }
+    });
+
+    it("answers 422 for a malformed body and is not taken for a device id", async () => {
+      const response = await fetch(`${apiUrl}/devices/enrollments/cancel`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-real-ip": "198.51.100.2" },
+        body: JSON.stringify({ deviceId: `${DEVICE_PREFIX}malformed` }),
+      });
+
+      expect(response.status).toBe(422);
+      expect((await response.json()).message).toBe("Invalid secret in body");
+    });
+
+    it("allows 60 a minute per client address, apart from the polls of that address", async () => {
+      const poll = (address: string) =>
+        fetch(`${apiUrl}/devices/enrollments/poll`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-real-ip": address },
+          body: JSON.stringify({ deviceId: `${DEVICE_PREFIX}nobody`, secret: "s" }),
+        });
+      const from = "198.51.100.60";
+      // The polls of an address use up their own budget
+      for (let i = 0; i < 60; i++) expect((await poll(from)).status).toBe(404);
+      expect((await poll(from)).status).toBe(429);
+
+      for (let i = 0; i < 60; i++) {
+        expect((await cancel(`${DEVICE_PREFIX}nobody`, "s", from)).status).toBe(404);
+      }
+      const limited = await cancel(`${DEVICE_PREFIX}nobody`, "s", from);
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get("retry-after")).toMatch(/^\d+$/);
+
+      // A refused request removes nothing, and another address is not held up
+      const deviceId = `${DEVICE_PREFIX}limited`;
+      await enrol(deviceId);
+      expect((await cancel(deviceId, deviceId, from)).status).toBe(429);
+      expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(1);
+      expect((await cancel(deviceId, deviceId, "198.51.100.61")).status).toBe(204);
+    });
+  });
+
   it.each(["lookup", "screen"])("GET %s answers 401 without a session", async path => {
     const response = await fetch(
       `${apiUrl}/devices/enrollments/${path}?userCode=BCDF-GHJK`,

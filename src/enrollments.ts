@@ -85,6 +85,13 @@ export const pollLimit = rateLimit({
   max: 60,
   key: req => clientAddress(req),
 });
+// A budget of its own, so that the polls of the devices behind an address
+// cannot keep one of them from withdrawing
+export const cancelLimit = rateLimit({
+  windowMs: 60_000,
+  max: 60,
+  key: req => clientAddress(req),
+});
 // Guessing a code means calling claim, reject, lookup or screen, so they share
 // one budget
 export const userLimit = rateLimit({
@@ -264,8 +271,16 @@ export const Create = async (req: express.Request, res: express.Response) => {
   }
 };
 
-export const Poll = async (req: express.Request, res: express.Response) => {
-  const { deviceId, secret } = (req.body ?? {}) as Record<string, unknown>;
+// Unknown device, wrong secret and expired enrollment all answer the same
+const notFound = () => new NotFoundError("Enrollment not found");
+
+/**
+ * The enrollment of the device in the body that was made with the secret in
+ * the body, whatever its status and expired or not. The secret is hashed and
+ * compared with every stored hash of the device in constant time.
+ */
+const findBySecret = async (body: unknown) => {
+  const { deviceId, secret } = (body ?? {}) as Record<string, unknown>;
   if (
     typeof deviceId !== "string" ||
     !deviceId ||
@@ -277,9 +292,6 @@ export const Poll = async (req: express.Request, res: express.Response) => {
     throw new UnprocessableEntityError("Invalid secret in body");
   }
 
-  // Unknown device, wrong secret and expired enrollment all answer the same
-  const notFound = () => new NotFoundError("Enrollment not found");
-
   const secretHash = hashSecret(secret);
   const candidates = await prisma.deviceEnrollment.findMany({
     where: { deviceId },
@@ -290,6 +302,15 @@ export const Poll = async (req: express.Request, res: express.Response) => {
     undefined,
   );
   if (!match) throw notFound();
+  return { deviceId, id: match.id };
+};
+
+const deleteIfExpired = (tx: Prisma.TransactionClient, id: bigint) =>
+  tx.$executeRaw`
+    DELETE FROM "DeviceEnrollment" WHERE "id" = ${id} AND "expiresAt" <= ${DB_NOW}`;
+
+export const Poll = async (req: express.Request, res: express.Response) => {
+  const { deviceId, id } = await findBySecret(req.body);
 
   // Discover the provider first, so that a failure does not create the token.
   const { issuer, clientId } = await oidcProvider();
@@ -297,10 +318,9 @@ export const Poll = async (req: express.Request, res: express.Response) => {
   // The answer is decided on the locked row, so a claim, a poll or the
   // expiry that runs at the same time cannot change it half way
   const answer = await prisma.$transaction(async tx => {
-    const enrollment = await lockLive(tx, Prisma.sql`"id" = ${match.id}`);
+    const enrollment = await lockLive(tx, Prisma.sql`"id" = ${id}`);
     if (!enrollment) {
-      await tx.$executeRaw`
-        DELETE FROM "DeviceEnrollment" WHERE "id" = ${match.id} AND "expiresAt" <= ${DB_NOW}`;
+      await deleteIfExpired(tx, id);
       return null;
     }
 
@@ -339,6 +359,33 @@ export const Poll = async (req: express.Request, res: express.Response) => {
   if (!answer) throw notFound();
 
   return res.json(answer);
+};
+
+/**
+ * The device gave up: its enrollment is removed, image and all, so nobody can
+ * look it up or approve it any more. An approved one stays, because its Device
+ * row exists and the token is the device's to collect.
+ */
+export const Cancel = async (req: express.Request, res: express.Response) => {
+  const { id } = await findBySecret(req.body);
+
+  // Decided on the locked row, as a poll is: a claim that runs at the same
+  // time either finds the row gone or has approved it before this reads it
+  const cancelled = await prisma.$transaction(async tx => {
+    const enrollment = await lockLive(tx, Prisma.sql`"id" = ${id}`);
+    if (!enrollment) {
+      await deleteIfExpired(tx, id);
+      return null;
+    }
+    if (enrollment.status === "approved") return false;
+
+    await tx.deviceEnrollment.deleteMany({ where: { id: enrollment.id } });
+    return true;
+  });
+  if (cancelled === null) throw notFound();
+  if (!cancelled) throw new ConflictError("Enrollment already approved");
+
+  return res.status(204).send();
 };
 
 export const Claim = async (req: express.Request, res: express.Response) => {
