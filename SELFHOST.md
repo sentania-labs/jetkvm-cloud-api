@@ -89,6 +89,20 @@ behind a reverse proxy set `REAL_IP_HEADER` as the README says.
   use up every enrollment.
 - It needs 0002, whose code it changes.
 
+`0004-feat-devices-send-a-screen-image-with-an-enrollment.patch` lets a device
+send a still image of the screen of the computer it is plugged into, so the
+user can tell which device a code belongs to before claiming it.
+
+- `POST /devices/enrollments` takes it as `screen`, the base64 of a JPEG of at
+  most 64 KiB. `GET /devices/enrollments/lookup` says what a pending code
+  stands for without claiming it, and `GET /devices/enrollments/screen` serves
+  the image. Both need a session and share the per-user limit of claim and
+  reject.
+- The image is kept in a new column (a second migration comes with the patch),
+  only while the code is pending: a claim or a rejection drops it, and a claim
+  also removes the device's other enrollments.
+- It has no setting. It needs 0003, and so 0002.
+
 To check a patch against a new `dev` or new PR heads, run
 `bash .github/selfhost/merge-prs.sh /tmp/inputs.txt` in a clean throwaway clone
 of the fork: it leaves the merged and patched tree checked out. To change the
@@ -98,7 +112,9 @@ To drop one (upstream does the same, or you no longer want it): delete its file.
 Without 0001, upstream ignores `UI_DEFAULT_VERSION`; without 0002, the
 `/devices/enrollments` routes are gone and the migration is not applied;
 without 0003, enrollments live 15 minutes whatever `ENROLLMENT_TTL_SECONDS`
-says. A patch that another needs goes only together with that other one.
+says; without 0004, `screen` in a request is ignored, and the lookup and
+screen routes and the second migration are gone. A patch that another needs
+goes only together with that other one.
 
 ## Retiring it
 
