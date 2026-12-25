@@ -23,19 +23,17 @@ const MAX_CA_CERTIFICATES = 16;
 // Every port is one more connection for each address
 export const MAX_PORTS = 4;
 
-const publicUrl = (name: string, value: string | undefined) => {
+const publicUrl = (name: string, value = "") => {
   let url: URL | undefined;
   try {
-    url = new URL(value ?? "");
+    url = new URL(value);
   } catch {
     // refused below
   }
   if (
     url?.protocol !== "https:" ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash
+    // In the text, as the URL parser does not report an empty one of these
+    /[?#]|^[^/]*\/\/[^/]*@/.test(value)
   ) {
     throw new Error(
       `${name} must be the https:// address of this cloud, without credentials, query or fragment, when ENROLLMENT_BY_ADDRESS is on`,
@@ -59,7 +57,7 @@ const caCertificates = (file: string) => {
   // The file is sent to devices, so a private key in it must stop the start
   const labels = [...pem.matchAll(/-----BEGIN ([^-]*)-----/g)].map(([, label]) => label);
   if (labels.length === 0 || labels.some(label => label !== "CERTIFICATE")) {
-    throw refuse("must hold CA certificates in PEM, and nothing else");
+    throw refuse("must hold CA certificates in PEM, and no PEM block of another kind");
   }
   const blocks =
     pem.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g) ?? [];
@@ -91,7 +89,7 @@ export const pairingSettings = (env = process.env): PairingSettings | null => {
   if (env.ENROLLMENT_BY_ADDRESS !== "true") return null;
 
   const allow = list(env.ENROLLMENT_ADDRESS_ALLOW).map(entry => {
-    const range = entry.includes("-") ? null : parseRange(entry);
+    const range = entry.includes("/") ? parseRange(entry) : null;
     if (!range) {
       throw new Error(
         `ENROLLMENT_ADDRESS_ALLOW must be a list of CIDRs such as 192.0.2.0/24, with no bits set after the prefix, got "${entry}"`,

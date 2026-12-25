@@ -112,7 +112,7 @@ It is off by default, and the routes below then do not exist. With it on, every 
 | `ENROLLMENT_ADDRESS_ALLOW` | Required. The CIDRs the server may call, separated by commas, such as `192.0.2.0/24`. |
 | `ENROLLMENT_ADDRESS_PORTS` | The ports it may call, at most 4, `80,443` by default. It speaks TLS on 443 and plain HTTP on every other port. |
 | `ENROLLMENT_PUBLIC_API_URL`, `ENROLLMENT_PUBLIC_APP_URL` | Required. The `https://` addresses of this cloud that a device is told to use. |
-| `ENROLLMENT_CA_FILE` | A PEM file with up to 16 CA certificates that a device needs to verify these addresses. It is sent to the devices, so the server does not start if it holds anything else, such as a private key. |
+| `ENROLLMENT_CA_FILE` | A PEM file with up to 16 CA certificates that a device needs to verify these addresses. It is sent to the devices, so the server does not start if it holds another kind of PEM block, such as a private key, or a certificate that is not a CA. |
 
 The API does not start if one of these is missing or malformed.
 
@@ -129,7 +129,7 @@ Errors of these routes have an `error` next to `name` and `message`: `403` `not_
 - No redirect is followed. What does not answer like a JetKVM is `unreachable`, after the same 3 seconds, whatever the cause. A complete call waits up to 20 seconds, because the device first makes its own request to this cloud; a reverse proxy in front of the API must allow that.
 - When the client goes away, the server hangs up on the device and claims nothing. A complete call that ends without a claim, for whatever reason, removes the enrollment it led to, so the user can start again. If the device asks only after that, its enrollment stays until it expires and nobody can claim it.
 - 8 addresses are probed at a time, for all users together, who take turns address by address, so 256 addresses with nothing on them take about 96 seconds. A web app should send a large range in parts. 8 pairing calls run at a time as well. The ports of an address are tried together, over at most 16 connections for probes and 16 for pairing calls, so with 3 or 4 ports fewer addresses are called at a time.
-- For each user: one probe and 4 pairing calls at a time, 1024 probed addresses and 300 pairing calls a minute, and 10 pairing calls a minute for one address. The limits are per process. Each device's own request for an enrollment counts toward the limit of its client address, so set `REAL_IP_HEADER` if devices reach the API through a proxy, or no more than 10 can be paired a minute.
+- For each user: one probe and 4 pairing calls at a time, 1024 probed addresses and 300 pairing calls a minute, and 10 pairing calls a minute for one address. The limits are per process: with several instances of the API, each one counts on its own, so a user gets the full limits, and the 8 addresses at a time, from every instance. Each device's own request for an enrollment counts toward the limit of its client address, so set `REAL_IP_HEADER` if devices reach the API through a proxy, or no more than 10 can be paired a minute.
 - A device's certificate cannot be verified, since it signs its own, and without TLS on the device the code or the password crosses the network as it does for a local login. Passwords are not stored or logged.
 
 ## Self-Hosting

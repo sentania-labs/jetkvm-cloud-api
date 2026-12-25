@@ -134,6 +134,29 @@ describe("pairingSettings", () => {
       { ENROLLMENT_ADDRESS_ALLOW: "192.0.2.1/24" },
       'got "192.0.2.1/24"',
     ],
+    [
+      "an address in the list",
+      { ENROLLMENT_ADDRESS_ALLOW: "192.0.2.1" },
+      'got "192.0.2.1"',
+    ],
+    [
+      "a range in the list",
+      { ENROLLMENT_ADDRESS_ALLOW: "192.0.2.1-192.0.2.9" },
+      'got "192.0.2.1-192.0.2.9"',
+    ],
+    ...["?", "#", "/?", "/#", "?a=b", "#a"].map(
+      end =>
+        [
+          `a URL that ends in ${end}`,
+          { ENROLLMENT_PUBLIC_API_URL: `https://a.test${end}` },
+          "ENROLLMENT_PUBLIC_API_URL",
+        ] as const,
+    ),
+    [
+      "empty credentials in a URL",
+      { ENROLLMENT_PUBLIC_APP_URL: "https://@a.test" },
+      "ENROLLMENT_PUBLIC_APP_URL",
+    ],
     ["port 0", { ENROLLMENT_ADDRESS_PORTS: "0" }, "ENROLLMENT_ADDRESS_PORTS"],
     ["port 65536", { ENROLLMENT_ADDRESS_PORTS: "80,65536" }, "ENROLLMENT_ADDRESS_PORTS"],
     ["five ports", { ENROLLMENT_ADDRESS_PORTS: "80,443,81,82,83" }, "at most 4 ports"],
@@ -167,9 +190,9 @@ describe("pairingSettings", () => {
     const start = (content: string) => () =>
       settings({ ENROLLMENT_CA_FILE: file(content) });
     // Above all not with the key, which would go to every device
-    expect(start(ca.cert + ca.key)).toThrow("and nothing else");
+    expect(start(ca.cert + ca.key)).toThrow("no PEM block of another kind");
     expect(start(leaf.cert)).toThrow("not a CA");
-    expect(start("")).toThrow("and nothing else");
+    expect(start("")).toThrow("no PEM block of another kind");
     expect(start(ca.cert.slice(0, 100))).toThrow("complete certificates");
     expect(
       start("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
