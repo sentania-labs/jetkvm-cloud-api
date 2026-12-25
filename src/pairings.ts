@@ -130,28 +130,62 @@ const pairPerAddress = rateLimit({
 export const pairLimit: express.RequestHandler = (req, res, next) =>
   pairPerUser(req, res, () => pairPerAddress(req, res, next));
 
-/** Runs at most `max` at a time, in the order they came. */
-export const slots = (max: number) => {
+/**
+ * Runs at most `max` at a time. The users that wait take turns, one job each,
+ * so a user with many jobs does not hold up another with one. A job whose
+ * signal aborts before its turn leaves the line and is not run.
+ */
+export const fairSlots = (max: number) => {
   let running = 0;
-  const waiting: (() => void)[] = [];
-  return async <T>(work: () => Promise<T>): Promise<T> => {
-    if (running >= max) await new Promise<void>(resolve => waiting.push(resolve));
-    else running++;
+  // In the order of their turns: who had one goes to the end
+  const lines = new Map<string, (() => void)[]>();
+  const fill = () => {
+    while (running < max) {
+      const [first] = lines;
+      if (!first) return;
+      const [user, [start, ...rest]] = first;
+      lines.delete(user);
+      if (rest.length > 0) lines.set(user, rest);
+      running++;
+      start();
+    }
+  };
+
+  return async <T>(
+    user: string,
+    signal: AbortSignal,
+    work: () => Promise<T>,
+  ): Promise<T | undefined> => {
+    if (signal.aborted) return undefined;
+    const started = await new Promise<boolean>(resolve => {
+      const start = () => {
+        signal.removeEventListener("abort", leave);
+        resolve(true);
+      };
+      const leave = () => {
+        const rest = (lines.get(user) ?? []).filter(job => job !== start);
+        if (rest.length > 0) lines.set(user, rest);
+        else lines.delete(user);
+        resolve(false);
+      };
+      signal.addEventListener("abort", leave, { once: true });
+      lines.set(user, [...(lines.get(user) ?? []), start]);
+      fill();
+    });
+    if (!started) return undefined;
     try {
       return await work();
     } finally {
-      // The slot goes to the next in line without being free in between
-      const next = waiting.shift();
-      if (next) next();
-      else running--;
+      running--;
+      fill();
     }
   };
 };
 
 // For the whole process, whoever asks. Pairing has its own, so that nobody's
 // probe of a large range keeps others from pairing.
-const probeSlot = slots(MAX_CALLS);
-const pairSlot = slots(MAX_CALLS);
+const probeSlot = fairSlots(MAX_CALLS);
+const pairSlot = fairSlots(MAX_CALLS);
 
 /**
  * What each user has running. The rate limits count a call when it starts; a
@@ -219,9 +253,7 @@ export const Probe = async (req: express.Request, res: express.Response) => {
       ips.map(async ip => {
         if (!isCallable(ip, PAIRING!)) return probeAnswer(ip.text, undefined, false);
         // Nobody waits for the rest once the connection is gone
-        const kvm = await probeSlot(async () =>
-          gone.aborted ? undefined : findKvm(ip.text, gone),
-        );
+        const kvm = await probeSlot(`${sub}`, gone, () => findKvm(ip.text, gone));
         return probeAnswer(ip.text, kvm, true);
       }),
     );
@@ -247,8 +279,7 @@ const withKvm = async (
   if (!isCallable(ip, PAIRING!)) return refuse(res, "not_allowed");
 
   const refused = await whileCounted(`pair ${userOf(req)}`, MAX_PAIRS_PER_USER, () =>
-    pairSlot(async () => {
-      if (gone.aborted) return;
+    pairSlot(`${userOf(req)}`, gone, async () => {
       const kvm = await findKvm(ip.text, gone);
       if (!kvm) return "unreachable";
       return kvm.pairing ? work(kvm, kvm.pairing, gone) : "unsupported";

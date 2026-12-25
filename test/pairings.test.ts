@@ -386,6 +386,32 @@ describe("probe", () => {
     expect((await probe(["203.0.113.1"], one)).status).toBe(200);
   });
 
+  it("lets another user's one address in while a user probes many", async () => {
+    const [one, two] = [await newUser(), await newUser()];
+    const { kvm, address } = await kvmAt({ on: { "/device/status": () => {} } });
+    const port = routes.get(`${address}:80`)!;
+    for (let i = 100; i < 200; i++) routes.set(`192.0.2.${i}:80`, port);
+    const quick = await kvmAt();
+
+    const leave = new AbortController();
+    const many = fetch(`${apiUrl}/devices/pairings/probe`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-user": one },
+      body: JSON.stringify({ addresses: ["192.0.2.100-192.0.2.199"] }),
+      signal: leave.signal,
+    }).catch(() => {});
+    await vi.waitFor(() => expect(kvm.requests).toHaveLength(8));
+    const started = performance.now();
+    const [found] = await (await probe([quick.address], two)).json();
+    const took = performance.now() - started;
+    leave.abort();
+    await many;
+
+    expect(found).toMatchObject({ supported: true });
+    // The first 8 silent addresses take 3 seconds, all 100 take 39
+    expect(took).toBeLessThan(5000);
+  });
+
   it("stops when the user goes away", async () => {
     const user = await newUser();
     const { kvm, address } = await kvmAt({ on: { "/device/status": () => {} } });
