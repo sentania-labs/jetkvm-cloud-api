@@ -12,6 +12,7 @@ import {
 } from "./errors";
 import { oidcProvider } from "./oidc-config";
 import { PAIRING } from "./pairing-config";
+import { missLimit } from "./miss-limit";
 import { clientAddress, rateLimit } from "./rate-limit";
 
 /**
@@ -67,42 +68,25 @@ const MAX_SCREEN_BASE64_LENGTH = Math.ceil(MAX_SCREEN_BYTES / 3) * 4;
 const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 // All rows, pending or decided, that have not expired
 const MAX_LIVE_ENROLLMENTS = 10_000;
-// Requests to create an enrollment, per client address and lifetime: room for a
-// site with 500 devices behind one address, and a tenth of MAX_LIVE_ENROLLMENTS
-const MAX_CREATES_PER_LIFETIME = 1000;
+// Of these, those that one client address asked for: room for a site with 500
+// devices behind one address, and a tenth of all
+const MAX_LIVE_PER_ADDRESS = 1000;
 const MAX_PAIRING_CREATES_PER_LIFETIME = 100;
 // 500 devices behind one address that poll every POLL_INTERVAL_SECONDS make
 // 6000 requests a minute. The rest is for polls that bunch up.
 const MAX_POLLS_PER_MINUTE = 7500;
 
-const createPerMinute = rateLimit({
+export const createLimit = rateLimit({
   windowMs: 60_000,
   max: 10,
   key: req => clientAddress(req),
 });
-// With a long lifetime, the budget of a minute alone would let one address
-// fill MAX_LIVE_ENROLLMENTS, and every other device would be refused
-const createPerLifetime = rateLimit({
-  windowMs: ENROLLMENT_TTL_SECONDS * 1000,
-  max: MAX_CREATES_PER_LIFETIME,
-  key: req => clientAddress(req),
-  // A window can last days. Refusing new addresses until one ends would keep
-  // devices out for as long, and the budget of a minute does refuse them.
-  whenFull: "forget-oldest",
-});
-// Their enrollments live shorter, so their budget comes back sooner
+// Next to MAX_LIVE_PER_ADDRESS, for enrollments that live only this long
 const createPerPairingLifetime = rateLimit({
   windowMs: PAIRING_TTL_SECONDS * 1000,
   max: MAX_PAIRING_CREATES_PER_LIFETIME,
   key: req => clientAddress(req),
 });
-// A request the first budget refuses does not count toward the second
-export const createLimit: express.RequestHandler = (req, res, next) =>
-  createPerMinute(req, res, () => {
-    // Without enrollment by address the nonce is ignored, and so it is here
-    const byPairing = PAIRING && req.body?.pairingNonce !== undefined;
-    (byPairing ? createPerPairingLifetime : createPerLifetime)(req, res, next);
-  });
 export const pollLimit = rateLimit({
   windowMs: 60_000,
   max: MAX_POLLS_PER_MINUTE,
@@ -117,14 +101,79 @@ export const cancelLimit = rateLimit({
 });
 // Guessing a code means calling claim, reject, lookup or screen, so they share
 // one budget
+const accountOf = (req: express.Request) =>
+  jose.decodeJwt(req.session?.id_token).sub ?? "unknown";
 export const userLimit = rateLimit({
   windowMs: 60_000,
   max: 10,
-  key: req => jose.decodeJwt(req.session?.id_token).sub ?? "unknown",
+  key: accountOf,
 });
+// Codes live for days, so guesses at 10 a minute would add up. An account is
+// only in the table while it has a wrong code of the last day.
+const takeMiss = missLimit({
+  windowMs: 24 * 60 * 60 * 1000,
+  max: 100,
+  maxKeys: 100_000,
+});
+
+/**
+ * A route that takes a user code. A code it does not find counts against the
+ * account, and past the limit every code is refused, right or wrong, before it
+ * is looked at. `found` is for a route that answers 404 for a code that exists.
+ */
+const codeRoute =
+  (
+    handler: (
+      req: express.Request,
+      res: express.Response,
+      found: () => void,
+    ) => Promise<unknown>,
+  ) =>
+  async (req: express.Request, res: express.Response) => {
+    const giveBack = takeMiss(accountOf(req), res);
+    let missed = false;
+    let exists = false;
+    try {
+      return await handler(req, res, () => (exists = true));
+    } catch (e) {
+      missed = e instanceof NotFoundError && !exists;
+      throw e;
+    } finally {
+      if (!missed) giveBack();
+    }
+  };
+
+// One line in the log for a device and hour, however often it asks
+const PENDING_CAP_LOG_MS = 60 * 60 * 1000;
+const MAX_PENDING_CAP_LOGS = 10_000;
+const pendingCapLogs = new Map<string, number>();
+const logPendingCap = (deviceId: string) => {
+  const now = Date.now();
+  // In the order they were logged
+  for (const [id, at] of pendingCapLogs) {
+    if (at > now - PENDING_CAP_LOG_MS) break;
+    pendingCapLogs.delete(id);
+  }
+  if (pendingCapLogs.has(deviceId) || pendingCapLogs.size >= MAX_PENDING_CAP_LOGS) return;
+  pendingCapLogs.set(deviceId, now);
+  // Quoted, as anyone can send any text for a device id
+  console.warn(
+    `Refused an enrollment: device ${JSON.stringify(deviceId)} already has ${MAX_ENROLLMENTS_PER_DEVICE} pending`,
+  );
+};
 
 const hashSecret = (secret: string) =>
   crypto.createHash("sha256").update(secret).digest("hex");
+
+/**
+ * What is stored of the address that asked. Keyed, as all IPv4 addresses could
+ * be hashed to find the one behind a plain hash.
+ */
+const clientHashOf = (req: express.Request) =>
+  crypto
+    .createHmac("sha256", process.env.COOKIE_SECRET ?? "")
+    .update(`enrollment client ${clientAddress(req)}`)
+    .digest("hex");
 
 const hashMatches = (storedHash: string, secretHash: string) =>
   crypto.timingSafeEqual(Buffer.from(storedHash, "hex"), Buffer.from(secretHash, "hex"));
@@ -191,6 +240,9 @@ const isUniqueViolation = (e: unknown) =>
 // row: columns are UTC timestamps, and clock_timestamp() moves while a
 // statement waits on a lock, unlike now(), which is fixed at transaction start
 const DB_NOW = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC')`;
+// The same for a statement that waits for no lock. An index on expiresAt can be
+// used with it, and not with clock_timestamp(), which differs for each row.
+const DB_STATEMENT_NOW = Prisma.sql`(statement_timestamp() AT TIME ZONE 'UTC')`;
 /** A lifetime from now, for an enrollment with this nonce hash or with none. */
 const dbExpiry = (nonceHash: string | null) =>
   Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC' + ${
@@ -219,7 +271,7 @@ const COLUMNS = Prisma.sql`
 const NOT_PAIRING = Prisma.sql`"pairingNonceHash" IS NULL`;
 
 const deleteExpired = (db: Prisma.TransactionClient | typeof prisma = prisma) =>
-  db.$executeRaw`DELETE FROM "DeviceEnrollment" WHERE "expiresAt" <= ${DB_NOW}`;
+  db.$executeRaw`DELETE FROM "DeviceEnrollment" WHERE "expiresAt" <= ${DB_STATEMENT_NOW}`;
 
 /**
  * The unexpired enrollment matching `where`, with its row locked. The lock is
@@ -255,6 +307,9 @@ export const Create = async (req: express.Request, res: express.Response) => {
   const image = decodeScreen(screen);
   // Without enrollment by address no call has a nonce, and the field is unknown
   const nonceHash = PAIRING ? pairingNonceHash(pairingNonce) : null;
+  // Only now, so that a malformed request does not count
+  if (nonceHash) createPerPairingLifetime(req, res, () => {});
+  const clientHash = clientHashOf(req);
 
   await deleteExpired();
 
@@ -262,6 +317,10 @@ export const Create = async (req: express.Request, res: express.Response) => {
     const userCode = generateUserCode();
     try {
       const enrollment = await prisma.$transaction(async tx => {
+        // One request at a time per client address, so its cap cannot be raced
+        // past. Always before the lock of the device: no two requests can wait
+        // for each other.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${clientHash}, 1))`;
         // One request at a time per device, so the cap and the lookup of an
         // existing enrollment cannot be raced past
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${deviceId}, 0))`;
@@ -296,19 +355,37 @@ export const Create = async (req: express.Request, res: express.Response) => {
         }
         // Decided enrollments wait for the device to collect them: they do not count
         if (existing.filter(e => e.status === "pending").length >= MAX_ENROLLMENTS_PER_DEVICE) {
-          throw new TooManyRequestsError("Too many pending enrollments for this device");
+          logPendingCap(deviceId);
+          throw Object.assign(
+            new TooManyRequestsError("Too many pending enrollments for this device"),
+            { error: "too_many_pending" },
+          );
+        }
+
+        // The rows themselves are counted, so neither the end of a window, nor a
+        // claim that extends one, nor a restart lets an address have more
+        const [address] = await tx.$queryRaw<{ live: bigint; seconds: number }[]>`
+          SELECT count(*) AS live,
+            extract(epoch FROM min("expiresAt") - ${DB_STATEMENT_NOW})::float8 AS seconds
+          FROM "DeviceEnrollment"
+          WHERE "clientHash" = ${clientHash} AND "expiresAt" > ${DB_STATEMENT_NOW}`;
+        if (address.live >= MAX_LIVE_PER_ADDRESS) {
+          res.set?.("Retry-After", String(Math.ceil(address.seconds)));
+          throw new TooManyRequestsError("Too many enrollments from this address");
         }
 
         const [{ live }] = await tx.$queryRaw<{ live: bigint }[]>`
-          SELECT count(*) AS live FROM "DeviceEnrollment" WHERE "expiresAt" > ${DB_NOW}`;
+          SELECT count(*) AS live FROM "DeviceEnrollment" WHERE "expiresAt" > ${DB_STATEMENT_NOW}`;
         if (live >= MAX_LIVE_ENROLLMENTS) {
           throw new TooManyRequestsError("Too many enrollments");
         }
 
         const [created] = await tx.$queryRaw<Enrollment[]>`
           INSERT INTO "DeviceEnrollment"
-            ("deviceId", "secretHash", "userCode", "expiresAt", "screen", "pairingNonceHash")
-          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${dbExpiry(nonceHash)}, ${image}, ${nonceHash})
+            ("deviceId", "secretHash", "userCode", "expiresAt", "screen", "pairingNonceHash",
+              "clientHash")
+          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${dbExpiry(nonceHash)}, ${image}, ${nonceHash},
+            ${clientHash})
           RETURNING ${COLUMNS}`;
         return created;
       });
@@ -332,7 +409,8 @@ const notFound = () => new NotFoundError("Enrollment not found");
 /**
  * The enrollment of the device in the body that was made with the secret in
  * the body, whatever its status and expired or not. The secret is hashed and
- * compared with every stored hash of the device in constant time.
+ * compared with every stored hash of the device in constant time. This one
+ * lookup by an index is all the work that a wrong device or secret causes.
  */
 const findBySecret = async (body: unknown) => {
   const { deviceId, secret } = (body ?? {}) as Record<string, unknown>;
@@ -348,24 +426,30 @@ const findBySecret = async (body: unknown) => {
   }
 
   const secretHash = hashSecret(secret);
-  const candidates = await prisma.deviceEnrollment.findMany({
-    where: { deviceId },
-    select: { id: true, secretHash: true },
-  });
+  const candidates = await prisma.$queryRaw<
+    { id: bigint; secretHash: string; expired: boolean }[]
+  >`
+    SELECT "id", "secretHash", "expiresAt" <= ${DB_NOW} AS "expired"
+    FROM "DeviceEnrollment" WHERE "deviceId" = ${deviceId}`;
   const match = candidates.reduce<(typeof candidates)[number] | undefined>(
     (found, c) => (hashMatches(c.secretHash, secretHash) ? c : found),
     undefined,
   );
   if (!match) throw notFound();
-  return { deviceId, id: match.id };
+  return { deviceId, id: match.id, expired: match.expired };
 };
 
-const deleteIfExpired = (tx: Prisma.TransactionClient, id: bigint) =>
+const deleteIfExpired = (tx: Prisma.TransactionClient | typeof prisma, id: bigint) =>
   tx.$executeRaw`
     DELETE FROM "DeviceEnrollment" WHERE "id" = ${id} AND "expiresAt" <= ${DB_NOW}`;
 
 export const Poll = async (req: express.Request, res: express.Response) => {
-  const { deviceId, id } = await findBySecret(req.body);
+  const { deviceId, id, expired } = await findBySecret(req.body);
+  // Before the provider is needed, so that it cannot turn this into an error
+  if (expired) {
+    await deleteIfExpired(prisma, id);
+    throw notFound();
+  }
 
   // Discover the provider first, so that a failure does not create the token.
   const { issuer, clientId } = await oidcProvider();
@@ -575,13 +659,13 @@ export const withdrawPairing = (nonce: string) =>
     where: { pairingNonceHash: hashSecret(nonce), status: "pending" },
   });
 
-export const Claim = async (req: express.Request, res: express.Response) => {
+export const Claim = codeRoute(async (req, res) => {
   const { sub } = jose.decodeJwt(req.session?.id_token);
   const { userCode, name } = (req.body ?? {}) as Record<string, unknown>;
   return res.json(await claimEnrollment(sub, userCode, name));
-};
+});
 
-export const Reject = async (req: express.Request, res: express.Response) => {
+export const Reject = codeRoute(async (req, res) => {
   const code = normalizeUserCode((req.body ?? {}).userCode);
 
   await deleteExpired();
@@ -603,7 +687,7 @@ export const Reject = async (req: express.Request, res: express.Response) => {
   if (!rejected) throw new NotFoundError("Enrollment not found");
 
   return res.status(204).send();
-};
+});
 
 // A device adopted the other way keeps its pending codes until they expire or
 // are claimed. They can no longer be claimed, so they show nothing either.
@@ -625,7 +709,7 @@ const findPending = async (code: string | null) => {
 };
 
 /** What a code stands for, so a user can look before claiming it. Claims nothing. */
-export const Lookup = async (req: express.Request, res: express.Response) => {
+export const Lookup = codeRoute(async (req, res) => {
   const enrollment = await findPending(normalizeUserCode(req.query?.userCode, "query"));
   if (!enrollment) throw new NotFoundError("Enrollment not found");
 
@@ -635,20 +719,21 @@ export const Lookup = async (req: express.Request, res: express.Response) => {
     expiresAt: enrollment.expiresAt.toISOString(),
     hasScreen: enrollment.hasScreen,
   });
-};
+});
 
-export const Screen = async (req: express.Request, res: express.Response) => {
+export const Screen = codeRoute(async (req, res, found) => {
   const code = normalizeUserCode(req.query?.userCode, "query");
 
   await deleteExpired();
   const [enrollment] = code
-    ? await prisma.$queryRaw<{ screen: Uint8Array }[]>`
+    ? await prisma.$queryRaw<{ screen: Uint8Array | null }[]>`
         SELECT "screen" FROM "DeviceEnrollment"
         WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
-          AND "screen" IS NOT NULL AND ${NOT_ADOPTED} AND ${NOT_PAIRING}`
+          AND ${NOT_ADOPTED} AND ${NOT_PAIRING}`
     : [];
   // No such code and a code without an image answer the same
-  if (!enrollment) throw new NotFoundError("Enrollment not found");
+  if (enrollment) found();
+  if (!enrollment?.screen) throw new NotFoundError("Enrollment not found");
 
   // The bytes came from a device nobody has vouched for yet: they are only
   // ever an image, shown in place and never kept by a cache
@@ -659,7 +744,7 @@ export const Screen = async (req: express.Request, res: express.Response) => {
     "Content-Disposition": "inline",
   });
   return res.send(Buffer.from(enrollment.screen));
-};
+});
 
 // Listing every pending enrollment shows its device id and code to any
 // signed-in user, so it is for deployments where that is acceptable

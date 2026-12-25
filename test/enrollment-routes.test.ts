@@ -117,6 +117,33 @@ describe("enrollment routes", () => {
     expect((await created.json()).name).toBe("UnprocessableEntityError");
   });
 
+  it("says in a field of its own that a device has 3 pending enrollments", async () => {
+    const deviceId = `${DEVICE_PREFIX}full`;
+    const ask = (secret: string) =>
+      fetch(`${apiUrl}/devices/enrollments`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-real-ip": "198.51.100.70" },
+        body: JSON.stringify({
+          deviceId,
+          secretHash: createHash("sha256").update(secret).digest("hex"),
+        }),
+      });
+    for (const secret of ["a", "b", "c"]) expect((await ask(secret)).status).toBe(201);
+
+    const refused = await ask("d");
+
+    expect(refused.status).toBe(429);
+    const body = await refused.json();
+    expect(body).toMatchObject({ name: "TooManyRequestsError", error: "too_many_pending" });
+    expect(JSON.stringify({ ...body, stack: undefined })).not.toContain(deviceId);
+
+    // The limit of a minute is another matter
+    for (let sent = 4; sent < 10; sent++) await ask("a");
+    const limited = await ask("a");
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).not.toHaveProperty("error");
+  });
+
   describe("a body the JSON parser refuses", () => {
     // What express.json() takes by default; the create route does not get more
     const JSON_LIMIT = 100 * 1024;

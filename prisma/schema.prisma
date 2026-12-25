@@ -48,9 +48,12 @@ model DeviceEnrollment {
   screen           Bytes? // JPEG of the screen the device sees, kept while the enrollment is pending
   // hex SHA-256 of the nonce of the pairing call that led to it; null when the device asked on its own
   pairingNonceHash String?  @unique
+  // keyed hash of the client address that asked, to count the rows of an address
+  clientHash       String?
 
   @@unique([deviceId, secretHash])
   @@index([expiresAt])
+  @@index([clientHash, expiresAt])
 }
 
 model TurnActivity {

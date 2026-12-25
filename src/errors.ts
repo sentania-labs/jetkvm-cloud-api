@@ -1,6 +1,8 @@
 export class HttpError extends Error {
   status: number;
   code?: string;
+  /** A fixed word that goes into the answer, for a client that has to tell the cause. */
+  error?: string;
 
   constructor(status: number, m?: string) {
     super(m);

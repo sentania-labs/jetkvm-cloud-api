@@ -1512,70 +1512,6 @@ describe("device enrollment", () => {
         return next;
       };
 
-      it("allows 1000 per lifetime and refuses the next with Retry-After", () => {
-        const next = send(createLimit, "192.0.2.31", 1000);
-        expect(next).toHaveBeenCalledTimes(1000);
-
-        // A new minute, so only the budget of the lifetime can refuse
-        vi.advanceTimersByTime(MINUTE);
-        const res = response();
-        expect(() => createLimit(from("192.0.2.31"), res, next)).toThrow(
-          expect.objectContaining({ status: 429 }),
-        );
-        expect(next).toHaveBeenCalledTimes(1000);
-        // 100 minutes of the 48 hours have passed
-        const left = 48 * 60 - 100;
-        expect(res.set).toHaveBeenCalledWith("Retry-After", String(left * 60));
-
-        // Another address has a budget of its own
-        expect(() => createLimit(from("192.0.2.32"), response(), next)).not.toThrow();
-
-        // And the first one again when the lifetime is over
-        vi.advanceTimersByTime(left * MINUTE);
-        expect(() => createLimit(from("192.0.2.31"), response(), next)).not.toThrow();
-      });
-
-      it("counts over the configured lifetime", async () => {
-        const enrollments = await withLifetime("604800");
-        const next = send(enrollments.createLimit, "192.0.2.33", 1000);
-        expect(next).toHaveBeenCalledTimes(1000);
-
-        // Past the default lifetime, and still inside the configured one
-        vi.advanceTimersByTime(6 * 24 * 60 * MINUTE);
-        expect(() =>
-          enrollments.createLimit(from("192.0.2.33"), response(), next),
-        ).toThrow(expect.objectContaining({ status: 429 }));
-
-        vi.advanceTimersByTime(24 * 60 * MINUTE);
-        expect(() =>
-          enrollments.createLimit(from("192.0.2.33"), response(), next),
-        ).not.toThrow();
-      });
-
-      it("takes a new address after 10000 others asked in the same lifetime", async () => {
-        const enrollments = await withLifetime("604800");
-        const next = vi.fn();
-        const ask = (address: string) =>
-          enrollments.createLimit(from(address), response(), next);
-        for (let n = 0; n < 10_000; n++) ask(`address-${n}`);
-
-        // Past the minute, whose budget counts no more than 10000 addresses
-        vi.advanceTimersByTime(MINUTE);
-        expect(() => ask("address-new")).not.toThrow();
-      });
-
-      it("gives a request with a nonce no budget of its own when by-address is off", () => {
-        send(createLimit, "192.0.2.35", 1000);
-        vi.advanceTimersByTime(MINUTE);
-
-        const req = Object.assign(from("192.0.2.35"), {
-          body: { pairingNonce: "a".repeat(64) },
-        });
-        expect(() => createLimit(req, response(), vi.fn())).toThrow(
-          expect.objectContaining({ status: 429 }),
-        );
-      });
-
       it("keeps the limit of 10 a minute", () => {
         const next = send(createLimit, "192.0.2.34", 10);
         expect(next).toHaveBeenCalledTimes(10);
@@ -1585,6 +1521,194 @@ describe("device enrollment", () => {
           expect.objectContaining({ status: 429 }),
         );
         expect(res.set).toHaveBeenCalledWith("Retry-After", "60");
+      });
+    });
+
+    describe("live enrollments, per client address", () => {
+      const HOUR = 3600;
+      const askFrom = (address: string, n: number | string, body: object = {}) =>
+        ({
+          body: { deviceId: `enrollments-test-site-${n}`, secretHash: SECRET_HASH, ...body },
+          headers: {},
+          socket: { remoteAddress: address },
+        }) as unknown as Request;
+      const live = () =>
+        testPrisma.deviceEnrollment.count({
+          where: {
+            deviceId: { startsWith: "enrollments-test-site-" },
+            expiresAt: { gt: new Date() },
+          },
+        });
+      /** As if the time had passed: the database has a clock of its own. */
+      const age = (seconds: number) =>
+        testPrisma.$executeRaw`
+          UPDATE "DeviceEnrollment" SET "expiresAt" = "expiresAt" - ${seconds} * interval '1 second'
+          WHERE "deviceId" LIKE 'enrollments-test-site-%'`;
+      /** Gives an address `count` live rows, the first `decided` of them approved. */
+      const fill = async (address: string, count: number, decided = 0) => {
+        await call(Create, askFrom(address, `${address}-0`));
+        const first = await testPrisma.deviceEnrollment.findFirstOrThrow({
+          where: { deviceId: `enrollments-test-site-${address}-0` },
+        });
+        const { id, userCode, ...row } = first;
+        await testPrisma.deviceEnrollment.createMany({
+          data: Array.from({ length: count - 1 }, (_, n) => ({
+            ...row,
+            deviceId: `enrollments-test-site-${address}-${n + 1}`,
+            userCode: `${address}-${n + 1}`,
+            status: n < decided ? "approved" : "pending",
+          })),
+        });
+        return first;
+      };
+
+      it("are never more than 1000, also when a window ends and the next one begins", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        const address = "192.0.2.41";
+        // The clocks of the limiter and of the rows move together
+        const pass = async (seconds: number) => {
+          vi.setSystemTime(Date.now() + seconds * 1000);
+          await age(seconds);
+        };
+        /** Ten requests, the most of a minute, with those that `store` for real. */
+        let asked = 0;
+        const minute = async (store: boolean) => {
+          for (let sent = 0; sent < 10; sent++) {
+            const req = askFrom(address, `window-${asked++}`);
+            try {
+              let allowed = false;
+              createLimit(req, mockResponse(), () => (allowed = true));
+              if (allowed && store) await call(Create, req);
+            } catch (e) {
+              expect(e).toMatchObject({ status: 429 });
+            }
+          }
+        };
+        const start = Date.now();
+        const liveNow = () =>
+          testPrisma.deviceEnrollment.count({
+            where: {
+              deviceId: { startsWith: "enrollments-test-site-" },
+              // The rows were aged, and the clock of the database was not moved
+              expiresAt: { gt: new Date(start) },
+            },
+          });
+        try {
+          // The worst case of a fixed window: one request opens it, 999 come in
+          // its last minutes, and as many as it takes when the next one begins
+          await call(Create, askFrom(address, "opens"));
+          createLimit(askFrom(address, "opens"), mockResponse(), () => {});
+          await pass(48 * HOUR - 100 * 60);
+          for (let n = 0; n < 99; n++) {
+            await minute(false);
+            await pass(60);
+          }
+          await fill(address, 999);
+          await pass(120);
+          expect(await liveNow()).toBe(999);
+
+          for (let n = 0; n < 5; n++) {
+            await minute(true);
+            await pass(60);
+          }
+          expect(await liveNow()).toBe(1000);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("count when decided too, are refused past 1000 with Retry-After, and make room as they end", async () => {
+        const first = await fill("192.0.2.42", 1000, 400);
+        await testPrisma.deviceEnrollment.update({
+          where: { id: first.id },
+          data: { expiresAt: new Date(Date.now() + 600_000) },
+        });
+
+        const res = mockResponse();
+        await expect(Create(askFrom("192.0.2.42", "next"), res)).rejects.toMatchObject({
+          status: 429,
+        });
+        const [name, seconds] = vi.mocked(res.set).mock.calls[0] as unknown as string[];
+        expect(name).toBe("Retry-After");
+        const retryAfter = Number(seconds);
+        expect(retryAfter).toBeGreaterThan(570);
+        expect(retryAfter).toBeLessThanOrEqual(600);
+        // The device may still repeat a request, and another address may ask
+        const again = await call(Create, askFrom("192.0.2.42", "192.0.2.42-0"));
+        expect(again._json.expiresAt).toBeTruthy();
+        expect((await call(Create, askFrom("192.0.2.43", "other")))._status).toBe(201);
+
+        await testPrisma.deviceEnrollment.update({
+          where: { id: first.id },
+          data: { expiresAt: new Date(Date.now() - 1000) },
+        });
+        expect((await call(Create, askFrom("192.0.2.42", "next")))._status).toBe(201);
+        expect(await live()).toBe(1001);
+      });
+
+      it("stay within the cap when requests arrive at once", async () => {
+        await fill("192.0.2.44", 998);
+
+        const results = await Promise.allSettled(
+          Array.from({ length: 6 }, (_, n) =>
+            call(Create, askFrom("192.0.2.44", `rush-${n}`)),
+          ),
+        );
+
+        expect(results.filter(r => r.status === "fulfilled")).toHaveLength(2);
+        expect(await live()).toBe(1000);
+      });
+
+      it("keep an address refused however many others ask, and refuse none of these", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          const ask = async (address: string, n: string, body?: object) => {
+            const req = askFrom(address, n, body);
+            let allowed = false;
+            createLimit(req, mockResponse(), () => (allowed = true));
+            expect(allowed).toBe(true);
+            return call(Create, req);
+          };
+          const spent = "192.0.2.45";
+          await fill(spent, 1000);
+          // As the limiter of a lifetime would have counted them
+          for (let n = 0; n < 100; n++) {
+            for (let sent = 0; sent < 10; sent++) {
+              createLimit(askFrom(spent, "x"), mockResponse(), () => {});
+            }
+            vi.advanceTimersByTime(60_000);
+          }
+          await rejection(ask(spent, "spent-more"), 429);
+
+          // More addresses than a limiter has room for, with requests that are
+          // malformed and so leave nothing behind
+          for (let n = 0; n < 11_000; n++) {
+            if (n % 5500 === 0) vi.advanceTimersByTime(60_000);
+            await expect(ask(`other-${n}`, "x", { secretHash: "" })).rejects.toMatchObject({
+              status: 422,
+            });
+          }
+          vi.advanceTimersByTime(60_000);
+
+          expect((await ask("192.0.2.46", "new"))._status).toBe(201);
+          await rejection(ask(spent, "spent-more"), 429);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("store a keyed hash of the address and not the address", async () => {
+        await call(Create, askFrom("192.0.2.47", "hash"));
+
+        const row = await testPrisma.deviceEnrollment.findFirstOrThrow({
+          where: { deviceId: "enrollments-test-site-hash" },
+        });
+        expect(row.clientHash).toMatch(/^[0-9a-f]{64}$/);
+        const plain = ["192.0.2.47", "enrollment client 192.0.2.47"].map(text =>
+          createHash("sha256").update(text).digest("hex"),
+        );
+        expect(plain).not.toContain(row.clientHash);
+        expect(Object.values(row).map(String).join()).not.toContain("192.0.2.47");
       });
     });
 
@@ -1669,33 +1793,243 @@ describe("device enrollment", () => {
         const enrollments = await withPairing("");
         vi.useFakeTimers({ toFake: ["Date"] });
         try {
-          const next = vi.fn();
           const ask = (body: object) =>
-            enrollments.createLimit(
-              {
-                body,
-                headers: {},
-                socket: { remoteAddress: "192.0.2.37" },
-              } as unknown as Request,
-              mockResponse(),
-              next,
-            );
+            call(enrollments.Create, {
+              body: { deviceId: DEVICE_ID, secretHash: SECRET_HASH, ...body },
+              headers: {},
+              socket: { remoteAddress: "192.0.2.37" },
+            } as unknown as Request);
           const pairing = { pairingNonce: NONCE };
+          // A malformed request does not count
           for (let sent = 0; sent < 100; sent++) {
-            if (sent > 0 && sent % 10 === 0) vi.advanceTimersByTime(60_000);
-            ask(pairing);
+            await rejection(ask({ ...pairing, secretHash: "short" }), 422);
           }
-          vi.advanceTimersByTime(60_000);
-          expect(() => ask(pairing)).toThrow(expect.objectContaining({ status: 429 }));
-          expect(() => ask({})).not.toThrow();
+          for (let sent = 0; sent < 100; sent++) await ask(pairing);
+          await rejection(ask(pairing), 429);
+          const own = { deviceId: "enrollments-test-own" };
+          expect((await ask(own))._status).toBe(201);
 
-          // 10 of the 15 minutes have passed
-          vi.advanceTimersByTime(5 * 60_000);
-          expect(() => ask(pairing)).not.toThrow();
+          vi.advanceTimersByTime(15 * 60_000);
+          expect((await ask(pairing))._status).toBe(201);
         } finally {
           vi.useRealTimers();
         }
       });
+    });
+  });
+
+  describe("wrong codes, per account", () => {
+    const DAY = 24 * 60 * 60 * 1000;
+    const WRONG = "ZZZZ-ZZZZ";
+    const tooMany = { status: 429, name: "TooManyRequestsError", message: "Too many requests" };
+    const routes = {
+      claim: [Claim, (userCode: string, sub: string) => sessionRequest({ userCode }, sub)],
+      reject: [Reject, (userCode: string, sub: string) => sessionRequest({ userCode }, sub)],
+      lookup: [Lookup, (userCode: string, sub: string) => queryRequest({ userCode }, sub)],
+      screen: [Screen, (userCode: string, sub: string) => queryRequest({ userCode }, sub)],
+    } as const;
+    const names = Object.keys(routes) as (keyof typeof routes)[];
+    // Each request has a session of its own, as after a new login
+    const ask = (route: keyof typeof routes, userCode: string, sub: string) =>
+      call(routes[route][0], routes[route][1](userCode, sub));
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("are 100 in any 24 hours over all four routes, and then a right code is refused as well", async () => {
+      const code = (await create({ screen: jpeg().toString("base64") }))._json.userCode;
+      // Of its own, with no miss from another test
+      const sub = "enrollments-test-guesser";
+      await testPrisma.user.create({ data: { googleId: sub } });
+      for (let n = 0; n < 100; n++) {
+        if (n === 50) vi.advanceTimersByTime(DAY / 2);
+        await rejection(ask(names[n % 4], WRONG, sub), 404);
+      }
+
+      for (const route of names) {
+        for (const userCode of [WRONG, code]) {
+          const res = mockResponse();
+          const [handler, request] = routes[route];
+          await expect(handler(request(userCode, sub), res)).rejects.toMatchObject(tooMany);
+          expect(res.set, route).toHaveBeenCalledWith("Retry-After", String(DAY / 2000));
+        }
+      }
+      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
+
+      // Half of them are a day old: 50 more, and not another 100
+      vi.advanceTimersByTime(DAY / 2);
+      for (let n = 0; n < 50; n++) await rejection(ask("lookup", WRONG, sub), 404);
+      await rejection(ask("lookup", code, sub), 429);
+
+      // Another account is not held up
+      expect((await ask("lookup", code, "enrollments-test-third"))._status).toBe(200);
+    });
+
+    it("do not include codes that exist, also when what is asked for does not", async () => {
+      // No screen image, which is a 404 for a right code
+      const code = await enrol();
+      const sub = "enrollments-test-admin";
+      for (let n = 0; n < 150; n++) await ask("lookup", code, sub);
+      for (let n = 0; n < 150; n++) await rejection(ask("screen", code, sub), 404);
+
+      await rejection(ask("lookup", WRONG, sub), 404);
+      expect((await ask("lookup", code, sub))._status).toBe(200);
+    });
+  });
+
+  describe("a device with 3 pending enrollments", () => {
+    it("is logged once an hour at warning level, with the device id quoted", async () => {
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const deviceId = "enrollments-test-full\nforged line";
+        const ask = (hash: string) => create({ deviceId, secretHash: hash.repeat(64) });
+        for (const hash of ["a", "b", "c"]) await ask(hash);
+        expect(warn).not.toHaveBeenCalled();
+
+        for (const hash of ["d", "e", "f"]) {
+          await expect(ask(hash)).rejects.toMatchObject({
+            status: 429,
+            error: "too_many_pending",
+          });
+        }
+        expect(warn.mock.calls).toEqual([
+          [`Refused an enrollment: device ${JSON.stringify(deviceId)} already has 3 pending`],
+        ]);
+
+        vi.advanceTimersByTime(60 * 60 * 1000);
+        await rejection(ask("d"), 429);
+        expect(warn).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  describe("an expired enrollment while the login provider cannot be reached", () => {
+    it("answers its poll 404, and a pending one with the error", async () => {
+      vi.resetModules();
+      // A module loaded again has not discovered the provider yet
+      const { Issuer: FreshIssuer } = await import("openid-client");
+      const discover = vi
+        .spyOn(FreshIssuer, "discover")
+        .mockRejectedValue(new Error("provider unreachable"));
+      vi.spyOn(Issuer, "discover").mockRejectedValue(new Error("provider unreachable"));
+      const fresh = await import("../src/enrollments");
+      try {
+        await enrol();
+        const pollRequest = () => bodyRequest({ deviceId: DEVICE_ID, secret: SECRET });
+        await expect(call(fresh.Poll, pollRequest())).rejects.toThrow("provider unreachable");
+
+        await testPrisma.deviceEnrollment.updateMany({
+          where: { deviceId: DEVICE_ID },
+          data: { expiresAt: new Date(Date.now() - 1000) },
+        });
+        await rejection(call(fresh.Poll, pollRequest()), 404);
+        expect(
+          await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
+        ).toBe(0);
+        discover.mockRestore();
+      } finally {
+        const { prisma } = await import("../src/db");
+        await prisma.$disconnect();
+        vi.resetModules();
+      }
+    });
+  });
+
+  describe("what the database does", () => {
+    type Plan = {
+      "Node Type": string;
+      "Index Name"?: string;
+      "Index Cond"?: string;
+      Plans?: Plan[];
+    };
+    const nodes = (plan: Plan): Plan[] => [plan, ...(plan.Plans ?? []).flatMap(nodes)];
+
+    /** The statements a call sends, and the plan of each on a table of 10000 rows. */
+    const statements = async (work: (handlers: typeof import("../src/enrollments")) => Promise<unknown>) => {
+      vi.resetModules();
+      const seen: { query: string; params: string }[] = [];
+      const { PrismaClient } = await import("@prisma/client");
+      const client = new PrismaClient({ log: [{ emit: "event", level: "query" }] });
+      client.$on("query", ({ query, params }) => seen.push({ query, params }));
+      vi.doMock("../src/db", () => ({ prisma: client }));
+      try {
+        await work(await import("../src/enrollments"));
+        await vi.waitFor(() => expect(seen.length).toBeGreaterThan(0));
+        await new Promise(resolve => setTimeout(resolve, 50));
+      } finally {
+        vi.doUnmock("../src/db");
+        await client.$disconnect();
+        vi.resetModules();
+      }
+      return seen;
+    };
+    const plan = async (query: string, params: string) => {
+      const literals = JSON.parse(params) as (string | number)[];
+      const sql = query.replace(/\$(\d+)/g, (_, n) => {
+        const value = literals[Number(n) - 1];
+        return typeof value === "number" ? `${value}` : `'${String(value).replace(/'/g, "''")}'`;
+      });
+      // Whether an index can answer it, and not whether that is cheaper just now:
+      // to count all rows, reading the table can be
+      const [, [row]] = await testPrisma.$transaction([
+        testPrisma.$executeRaw`SET LOCAL enable_seqscan = off`,
+        testPrisma.$queryRawUnsafe<{ "QUERY PLAN": { Plan: Plan }[] }[]>(
+          `EXPLAIN (FORMAT JSON) ${sql}`,
+        ),
+      ]);
+      return nodes(row["QUERY PLAN"][0].Plan);
+    };
+
+    beforeEach(async () => {
+      await testPrisma.deviceEnrollment.createMany({
+        data: Array.from({ length: 9000 }, (_, n) => ({
+          deviceId: `enrollments-test-plan-${n}`,
+          secretHash: SECRET_HASH,
+          userCode: `plan-${n}`,
+          clientHash: `client-${n % 20}`,
+          expiresAt: new Date(Date.now() + 3_600_000),
+        })),
+      });
+      await testPrisma.$executeRawUnsafe(`VACUUM ANALYZE "DeviceEnrollment"`);
+    });
+
+    it("is one lookup by an index for a poll that finds nothing", async () => {
+      const seen = await statements(({ Poll }) =>
+        rejection(call(Poll, bodyRequest({ deviceId: "enrollments-test-nobody", secret: "s" })), 404),
+      );
+
+      expect(seen).toHaveLength(1);
+      const used = await plan(seen[0].query, seen[0].params);
+      expect(used).toMatchObject([
+        {
+          "Index Name": "DeviceEnrollment_deviceId_secretHash_key",
+          "Index Cond": expect.stringContaining("deviceId"),
+        },
+      ]);
+    });
+
+    it("finds by an index what to clean up and what to count, for a new enrollment", async () => {
+      const seen = await statements(({ Create }) =>
+        call(Create, bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH })),
+      );
+
+      // The cleanup, the rows of the address, and all rows. The others are for
+      // one device.
+      const reads = seen.filter(
+        ({ query }) => /"expiresAt" (<=|>)/.test(query) && !/"deviceId" =/.test(query),
+      );
+      expect(reads).toHaveLength(3);
+      for (const { query, params } of reads) {
+        const conditions = (await plan(query, params)).map(node => node["Index Cond"]);
+        expect(conditions.join(), query).toContain("expiresAt");
+      }
     });
   });
 

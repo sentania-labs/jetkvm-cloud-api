@@ -263,6 +263,7 @@ app.use(
     const payload = {
       name: err.name,
       message: err.message,
+      ...(err instanceof HttpError && err.error && { error: err.error }),
       ...(isProduction ? {} : { stack: err.stack }),
     };
 
