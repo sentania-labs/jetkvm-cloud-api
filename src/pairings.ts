@@ -1,7 +1,13 @@
 import { randomBytes } from "crypto";
+import { setMaxListeners } from "events";
 import express from "express";
 import * as jose from "jose";
-import { claimEnrollment, claimingUser, deviceName } from "./enrollments";
+import {
+  claimEnrollment,
+  claimingUser,
+  deviceName,
+  withdrawPairing,
+} from "./enrollments";
 import { ConflictError, NotFoundError, UnprocessableEntityError } from "./errors";
 import { parseIp, parseRange, toIp, type Ip } from "./ip";
 import {
@@ -166,6 +172,16 @@ const whileCounted = async <T>(key: string, max: number, work: () => Promise<T>)
   }
 };
 
+/** Aborts when the client goes away, which ends what was started for it. */
+const clientGone = (res: express.Response) => {
+  const gone = new AbortController();
+  // A probe has a listener for each address
+  setMaxListeners(0, gone.signal);
+  if (res.closed) gone.abort();
+  else res.once("close", () => gone.abort());
+  return gone.signal;
+};
+
 const probeAnswer = (address: string, kvm: Kvm | undefined, allowed: boolean) => {
   const pairing = kvm?.pairing;
   const reason = !allowed
@@ -195,6 +211,7 @@ const probeAnswer = (address: string, kvm: Kvm | undefined, allowed: boolean) =>
 export const Probe = async (req: express.Request, res: express.Response) => {
   const ips = bodyAddresses(req);
   const sub = userOf(req);
+  const gone = clientGone(res);
 
   const probed = await whileCounted(`probe ${sub}`, 1, async () => {
     console.log("Probing", ips.length, "addresses for user", sub);
@@ -203,7 +220,7 @@ export const Probe = async (req: express.Request, res: express.Response) => {
         if (!isCallable(ip, PAIRING!)) return probeAnswer(ip.text, undefined, false);
         // Nobody waits for the rest once the connection is gone
         const kvm = await probeSlot(async () =>
-          res.closed ? undefined : findKvm(ip.text),
+          gone.aborted ? undefined : findKvm(ip.text, gone),
         );
         return probeAnswer(ip.text, kvm, true);
       }),
@@ -219,26 +236,31 @@ export const Probe = async (req: express.Request, res: express.Response) => {
 const withKvm = async (
   req: express.Request,
   res: express.Response,
-  work: (kvm: Kvm, pairing: NonNullable<Kvm["pairing"]>) => Promise<ErrorCode | void>,
+  work: (
+    kvm: Kvm,
+    pairing: NonNullable<Kvm["pairing"]>,
+    gone: AbortSignal,
+  ) => Promise<ErrorCode | void>,
 ) => {
+  const gone = clientGone(res);
   const ip = bodyAddress(req);
   if (!isCallable(ip, PAIRING!)) return refuse(res, "not_allowed");
 
   const refused = await whileCounted(`pair ${userOf(req)}`, MAX_PAIRS_PER_USER, () =>
     pairSlot(async () => {
-      if (res.closed) return;
-      const kvm = await findKvm(ip.text);
+      if (gone.aborted) return;
+      const kvm = await findKvm(ip.text, gone);
       if (!kvm) return "unreachable";
-      return kvm.pairing ? work(kvm, kvm.pairing) : "unsupported";
+      return kvm.pairing ? work(kvm, kvm.pairing, gone) : "unsupported";
     }),
   );
-  if (!refused) return;
+  if (!refused || gone.aborted) return;
   console.log("Pairing", ip.text, "for user", userOf(req), "refused:", refused);
   refuse(res, refused);
 };
 
 export const Start = (req: express.Request, res: express.Response) =>
-  withKvm(req, res, async (kvm, pairing) => {
+  withKvm(req, res, async (kvm, pairing, gone) => {
     if (pairing.adopted) return "adopted";
     if (pairing.pending) return "pending";
     if (pairing.authMode === "password") {
@@ -246,7 +268,7 @@ export const Start = (req: express.Request, res: express.Response) =>
       return;
     }
 
-    const started = await startPairing(kvm);
+    const started = await startPairing(kvm, gone);
     // The KVM may be showing a code by now, so this is not one to repeat
     if (started === "timeout") return "unreachable";
     if (typeof started === "string") return started;
@@ -290,7 +312,7 @@ export const Complete = async (req: express.Request, res: express.Response) => {
   const name = deviceName(body.name);
   const { googleId: sub } = await claimingUser(userOf(req));
 
-  return withKvm(req, res, async (kvm, pairing) => {
+  return withKvm(req, res, async (kvm, pairing, gone) => {
     if (pairing.adopted) return "adopted";
     // A password goes only to a KVM that asks for one, and a new one only to a
     // KVM that has none yet
@@ -300,19 +322,29 @@ export const Complete = async (req: express.Request, res: express.Response) => {
     // While the KVM is asked, its own request for an enrollment arrives here:
     // nothing is locked and no transaction is open until it has answered
     const nonce = randomBytes(32).toString("hex");
-    const enrolled = await completePairing(kvm, proof, nonce);
-    if (typeof enrolled === "string") return enrolled;
-
-    // The KVM could name the code of any device. Only the enrollment that was
-    // asked for with this call's nonce is claimed.
-    const { deviceId, userCode } = enrolled;
+    let claimed: Awaited<ReturnType<typeof claimEnrollment>> | undefined;
     try {
-      const claimed = await claimEnrollment(sub, userCode, name, { nonce, deviceId });
+      const enrolled = await completePairing(kvm, proof, nonce, gone);
+      if (typeof enrolled === "string") return enrolled;
+
+      // The KVM could name the code of any device. Only the enrollment that was
+      // asked for with this call's nonce is claimed, and only for a client that
+      // is still there to learn of it.
+      const { deviceId, userCode } = enrolled;
+      const pairingCall = { nonce, deviceId, signal: gone };
+      claimed = await claimEnrollment(sub, userCode, name, pairingCall);
       res.json(claimed);
     } catch (e) {
       if (e instanceof NotFoundError) return "claim_failed";
       if (e instanceof ConflictError) return "adopted";
       throw e;
+    } finally {
+      // So the KVM learns with its next poll that it can be paired again
+      if (!claimed) {
+        await withdrawPairing(nonce).catch(e =>
+          console.error("Could not withdraw an enrollment by address:", e),
+        );
+      }
     }
   });
 };

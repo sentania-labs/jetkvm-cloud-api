@@ -32,13 +32,15 @@ type Answer = { status: number; json: unknown };
 /**
  * One request. "failed" is every way to get no usable HTTP answer, on purpose
  * without a reason. "timeout" is a KVM that was connected and did not finish
- * its answer in time; its connection is closed, which tells it to give up.
+ * its answer in time; its connection is closed, which tells it to give up. So
+ * is that of a call whose signal aborts, which is "failed".
  */
 const send = (
   address: string,
   port: number,
   request: keyof typeof REQUESTS,
   timeoutMs: number,
+  signal: AbortSignal,
   body?: object,
 ): Promise<Answer | "failed" | "timeout"> => {
   // Checked where the socket is opened, whatever the callers checked before
@@ -47,6 +49,7 @@ const send = (
     throw new Error("Refused to call an address that is not allowed");
   }
 
+  if (signal.aborted) return Promise.resolve("failed");
   return new Promise(resolve => {
     const payload = body && JSON.stringify(body);
     const options: https.RequestOptions = {
@@ -78,9 +81,12 @@ const send = (
     const finish = (result: Answer | "failed" | "timeout") => {
       clearTimeout(connecting);
       clearTimeout(answering);
+      signal.removeEventListener("abort", abort);
       resolve(result);
       req.destroy();
     };
+    const abort = () => finish("failed");
+    signal.addEventListener("abort", abort);
     const connecting = setTimeout(finish, Math.min(CALL_TIMEOUT_MS, timeoutMs), "failed");
     // For the headers and the body together, so a slow trickle does not extend it
     const answering = setTimeout(finish, timeoutMs, "timeout");
@@ -153,12 +159,20 @@ export type Kvm = {
   pairing?: z.infer<typeof pairingAnswer>;
 };
 
-const askPort = async (address: string, port: number, until: number) => {
+const askPort = async (
+  address: string,
+  port: number,
+  until: number,
+  signal: AbortSignal,
+) => {
   // Every firmware has this one, so anything else that listens is left alone after it
-  const status = read(await send(address, port, "status", CALL_TIMEOUT_MS), statusAnswer);
+  const status = read(
+    await send(address, port, "status", CALL_TIMEOUT_MS, signal),
+    statusAnswer,
+  );
   const left = until - Date.now();
   if (!status || left <= 0) return undefined;
-  const answer = await send(address, port, "pairing", left);
+  const answer = await send(address, port, "pairing", left, signal);
   if (typeof answer === "string") return undefined;
   const kvm: Kvm = { address, port, ...status, pairing: read(answer, pairingAnswer) };
   return kvm;
@@ -170,14 +184,21 @@ const askPort = async (address: string, port: number, until: number) => {
  * answer nor how long it took tells a closed port from a filtered one or from
  * another service.
  */
-export const findKvm = async (address: string): Promise<Kvm | undefined> => {
+export const findKvm = async (
+  address: string,
+  signal: AbortSignal,
+): Promise<Kvm | undefined> => {
   const until = Date.now() + CALL_TIMEOUT_MS;
   const found = (
-    await Promise.all(PAIRING!.ports.map(port => askPort(address, port, until)))
+    await Promise.all(PAIRING!.ports.map(port => askPort(address, port, until, signal)))
   ).filter((kvm): kvm is Kvm => kvm !== undefined);
   const rank = (kvm: Kvm) => (kvm.pairing ? 2 : 0) + (kvm.port === 443 ? 1 : 0);
   const [best] = found.sort((a, b) => rank(b) - rank(a));
-  if (!best) await sleep(Math.max(0, until - Date.now()));
+  if (!best) {
+    const left = Math.max(0, until - Date.now());
+    // Rejects when the signal aborts: nobody is left to hide the time from
+    await sleep(left, undefined, { signal }).catch(() => {});
+  }
   return best;
 };
 
@@ -216,8 +237,8 @@ const refusal = (answer: Answer | "failed" | "timeout"): Refusal => {
   }
 };
 
-export const startPairing = async ({ address, port }: Kvm) => {
-  const answer = await send(address, port, "start", CALL_TIMEOUT_MS, {});
+export const startPairing = async ({ address, port }: Kvm, signal: AbortSignal) => {
+  const answer = await send(address, port, "start", CALL_TIMEOUT_MS, signal, {});
   return read(answer, startAnswer, 201) ?? refusal(answer);
 };
 
@@ -229,9 +250,10 @@ export const completePairing = async (
   { address, port }: Kvm,
   proof: Proof,
   pairingNonce: string,
+  signal: AbortSignal,
 ) => {
   const { cloudApiUrl, cloudAppUrl, extraCaPem } = PAIRING!;
-  const answer = await send(address, port, "complete", COMPLETE_TIMEOUT_MS, {
+  const answer = await send(address, port, "complete", COMPLETE_TIMEOUT_MS, signal, {
     ...proof,
     cloudApiUrl,
     cloudAppUrl,

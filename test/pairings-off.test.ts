@@ -71,7 +71,10 @@ it("has no route, says nothing in the settings and makes no call", async () => {
 
   const { startPairing } = await import("../src/kvm-client");
   await expect(
-    startPairing({ address: "192.0.2.1", port: 80, isSetup: true }),
+    startPairing(
+      { address: "192.0.2.1", port: 80, isSetup: true },
+      new AbortController().signal,
+    ),
   ).rejects.toThrow("not allowed");
   expect(calls).toEqual([]);
 });

@@ -403,11 +403,9 @@ describe("probe", () => {
     leave.abort();
     await left;
 
-    // The user's one probe is over when the 8 calls that ran are
-    await vi.waitFor(
-      async () => expect((await probe(["203.0.113.1"], user)).status).toBe(200),
-      { timeout: 6000, interval: 500 },
-    );
+    // The 8 calls that ran are hung up on, and the user can probe again
+    await vi.waitFor(() => expect(kvm.hungUp).toBe(8));
+    expect((await probe(["203.0.113.1"], user)).status).toBe(200);
     expect(kvm.requests).toHaveLength(8);
   });
 
@@ -752,6 +750,98 @@ describe("complete", () => {
       });
       expect(device?.user.googleId).toBe(user);
     }
+  });
+
+  describe("whose client goes away", () => {
+    /** A complete call that the client can leave. */
+    const leaving = (body: object) => {
+      const leave = new AbortController();
+      const left = fetch(`${apiUrl}/devices/pairings/complete`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-test-user": OWNER },
+        body: JSON.stringify(body),
+        signal: leave.signal,
+      }).then(
+        () => "answered",
+        () => "left",
+      );
+      return async () => {
+        leave.abort();
+        expect(await left).toBe("left");
+      };
+    };
+    const expectNothingLeft = async (kvm: FakeKvm) => {
+      const { deviceId } = kvm;
+      expect(await deviceOf(kvm)).toBeNull();
+      expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(0);
+    };
+
+    it("sends no proof when that is while it looks for the KVM", async () => {
+      const { kvm, address } = await kvmAt({ authMode: "password" });
+      kvm.on["/device/status"] = (_req, res) =>
+        void setTimeout(() => res.end('{"isSetup":true}'), 500);
+      const leave = leaving({ address, password: kvm.password });
+      await vi.waitFor(() => expect(kvm.requests).toHaveLength(1));
+      await leave();
+
+      await vi.waitFor(() => expect(kvm.hungUp).toBe(1));
+      await new Promise(done => setTimeout(done, 800));
+      expect(kvm.requests.map(({ url }) => url)).toEqual(["/device/status"]);
+    });
+
+    it("hangs up on the KVM and withdraws what it asked for", async () => {
+      const { kvm, address } = await kvmAt({ authMode: "password", slowMs: 5000 });
+      const { deviceId, password } = kvm;
+      const leave = leaving({ address, password });
+      await vi.waitFor(async () =>
+        expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(1),
+      );
+      await leave();
+
+      await vi.waitFor(() => expect(kvm.hungUp).toBe(1), { timeout: 1000 });
+      await vi.waitFor(() => expectNothingLeft(kvm), { timeout: 1000 });
+
+      // The user tries again, and the KVM asks with a new secret
+      Object.assign(kvm, { slowMs: 0, secret: "another" });
+      expect((await complete({ address, password })).status).toBe(200);
+      expect(await deviceOf(kvm)).toMatchObject({ user: { googleId: OWNER } });
+    });
+
+    it("does not claim when the KVM has answered already", async () => {
+      const { kvm, address } = await kvmAt({ authMode: "password" });
+      const { deviceId, password } = kvm;
+      // The claim waits for this lock, as for a request of the same device
+      let release!: () => void;
+      const released = new Promise<void>(resolve => (release = resolve));
+      let holding!: Promise<unknown>;
+      kvm.on["/cloud/pairing/complete"] = async (_req, res, body) => {
+        const { userCode } = await kvm.enroll(JSON.parse(body).pairingNonce);
+        await new Promise<void>(locked => {
+          holding = testPrisma.$transaction(
+            async tx => {
+              await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${deviceId}, 0))`;
+              locked();
+              await released;
+            },
+            { timeout: 10_000 },
+          );
+        });
+        res.end(JSON.stringify({ deviceId, userCode }));
+      };
+      const leave = leaving({ address, password });
+      await vi.waitFor(async () => {
+        const [{ waiting }] = await testPrisma.$queryRaw<{ waiting: bigint }[]>`
+          SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
+        expect(waiting).toBe(1n);
+      });
+      await leave();
+      // Until the server has seen the connection close
+      await new Promise(done => setTimeout(done, 200));
+      release();
+      await holding;
+
+      await vi.waitFor(() => expectNothingLeft(kvm));
+    });
   });
 
   it("never logs a password or returns it in an error", async () => {

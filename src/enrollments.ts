@@ -436,13 +436,14 @@ export const claimingUser = async (sub: string | undefined) => {
  * Claims the enrollment a code stands for, if the device asked for it on its
  * own. With `pairing`, claims the one enrollment that carries the nonce of
  * that call instead: what the KVM answered does not select it, but has to
- * match it. Neither can claim the other's.
+ * match it. Neither can claim the other's. A call whose signal has aborted
+ * claims nothing.
  */
 export const claimEnrollment = async (
   sub: string | undefined,
   userCode: unknown,
   nameInput: unknown,
-  pairing?: { nonce: string; deviceId: string },
+  pairing?: { nonce: string; deviceId: string; signal: AbortSignal },
 ) => {
   if (!sub) throw new UnauthorizedError("Missing sub in token");
 
@@ -474,7 +475,8 @@ export const claimEnrollment = async (
       if (!enrollment) return null;
       if (
         pairing &&
-        (!enrollment.pairingNonceHash ||
+        (pairing.signal.aborted ||
+          !enrollment.pairingNonceHash ||
           !hashMatches(enrollment.pairingNonceHash, hashSecret(pairing.nonce)) ||
           enrollment.deviceId !== pairing.deviceId ||
           enrollment.userCode !== code)
@@ -537,6 +539,15 @@ export const claimEnrollment = async (
 
   return claimed;
 };
+
+/**
+ * Removes the enrollment a pairing call led to and did not claim. Nothing else
+ * can claim it, so it would only keep the device waiting until it expires.
+ */
+export const withdrawPairing = (nonce: string) =>
+  prisma.deviceEnrollment.deleteMany({
+    where: { pairingNonceHash: hashSecret(nonce), status: "pending" },
+  });
 
 export const Claim = async (req: express.Request, res: express.Response) => {
   const { sub } = jose.decodeJwt(req.session?.id_token);
