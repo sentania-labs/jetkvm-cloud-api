@@ -288,6 +288,7 @@ describe("enrollment routes", () => {
     });
 
     it("allows 60 a minute per client address, apart from the polls of that address", async () => {
+      const { pollLimit } = await import("../src/enrollments");
       const poll = (address: string) =>
         fetch(`${apiUrl}/devices/enrollments/poll`, {
           method: "POST",
@@ -296,7 +297,12 @@ describe("enrollment routes", () => {
         });
       const from = "198.51.100.60";
       // The polls of an address use up their own budget
-      for (let i = 0; i < 60; i++) expect((await poll(from)).status).toBe(404);
+      expect((await poll(from)).status).toBe(404);
+      // All but the first go to the limiter itself: there are 7500 a minute
+      const req = { headers: { "x-real-ip": from } } as unknown as express.Request;
+      const next = vi.fn();
+      for (let i = 1; i < 7500; i++) pollLimit(req, {} as express.Response, next);
+      expect(next).toHaveBeenCalledTimes(7499);
       expect((await poll(from)).status).toBe(429);
 
       for (let i = 0; i < 60; i++) {

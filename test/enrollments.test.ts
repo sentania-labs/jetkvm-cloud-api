@@ -25,6 +25,7 @@ const {
   Settings,
   createLimit,
   enrollmentTtlSeconds,
+  pollLimit,
 } = await import("../src/enrollments");
 const { Delete } = await import("../src/devices");
 
@@ -186,15 +187,15 @@ describe("device enrollment", () => {
   });
 
   describe("POST /devices/enrollments", () => {
-    it("answers 201 with a user code, an expiry in 15 minutes by default and the poll interval", async () => {
+    it("answers 201 with a user code, an expiry in 48 hours by default and the poll interval", async () => {
       const res = await create();
 
       expect(res._status).toBe(201);
       expect(res._json.userCode).toMatch(CODE_PATTERN);
       expect(res._json.interval).toBe(5);
       const expiresIn = new Date(res._json.expiresAt).getTime() - Date.now();
-      expect(expiresIn).toBeGreaterThan(14 * 60_000);
-      expect(expiresIn).toBeLessThanOrEqual(15 * 60_000);
+      expect(expiresIn).toBeGreaterThan((48 * 60 - 1) * 60_000);
+      expect(expiresIn).toBeLessThanOrEqual(48 * 60 * 60_000);
     });
 
     it("stores the hash of the secret and never the secret", async () => {
@@ -1389,22 +1390,22 @@ describe("device enrollment", () => {
       vi.resetModules();
     });
 
-    it("defaults to 900 seconds when it is not set or empty", () => {
-      expect(enrollmentTtlSeconds(undefined)).toBe(900);
-      expect(enrollmentTtlSeconds("")).toBe(900);
+    it("defaults to 172800 seconds when it is not set or empty", () => {
+      expect(enrollmentTtlSeconds(undefined)).toBe(172800);
+      expect(enrollmentTtlSeconds("")).toBe(172800);
     });
 
-    it("accepts 60 to 86400 seconds", () => {
+    it("accepts 60 to 604800 seconds", () => {
       expect(enrollmentTtlSeconds("60")).toBe(60);
       expect(enrollmentTtlSeconds("3600")).toBe(3600);
-      expect(enrollmentTtlSeconds("86400")).toBe(86400);
+      expect(enrollmentTtlSeconds("604800")).toBe(604800);
     });
 
-    it.each(["59", "86401", "0", "-900", "900.5", "9e2", "0x384", "15m", " 900", "true"])(
+    it.each(["59", "604801", "0", "-900", "900.5", "9e2", "0x384", "15m", " 900", "true"])(
       "refuses %j, naming the variable and the range",
       value => {
         expect(() => enrollmentTtlSeconds(value)).toThrow(
-          `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 86400, got "${value}"`,
+          `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 604800, got "${value}"`,
         );
       },
     );
@@ -1413,7 +1414,7 @@ describe("device enrollment", () => {
       await expect(withLifetime("30")).rejects.toThrow(/ENROLLMENT_TTL_SECONDS must be/);
     });
 
-    it.each([60, 86400])("gives a new enrollment %d seconds", async seconds => {
+    it.each([60, 604800])("gives a new enrollment %d seconds", async seconds => {
       const enrollments = await withLifetime(String(seconds));
 
       const res = await call(
@@ -1511,9 +1512,9 @@ describe("device enrollment", () => {
         return next;
       };
 
-      it("allows 100 per lifetime and refuses the next with Retry-After", () => {
-        const next = send(createLimit, "192.0.2.31", 100);
-        expect(next).toHaveBeenCalledTimes(100);
+      it("allows 1000 per lifetime and refuses the next with Retry-After", () => {
+        const next = send(createLimit, "192.0.2.31", 1000);
+        expect(next).toHaveBeenCalledTimes(1000);
 
         // A new minute, so only the budget of the lifetime can refuse
         vi.advanceTimersByTime(MINUTE);
@@ -1521,33 +1522,58 @@ describe("device enrollment", () => {
         expect(() => createLimit(from("192.0.2.31"), res, next)).toThrow(
           expect.objectContaining({ status: 429 }),
         );
-        expect(next).toHaveBeenCalledTimes(100);
-        // 10 of the 15 minutes have passed
-        expect(res.set).toHaveBeenCalledWith("Retry-After", "300");
+        expect(next).toHaveBeenCalledTimes(1000);
+        // 100 minutes of the 48 hours have passed
+        const left = 48 * 60 - 100;
+        expect(res.set).toHaveBeenCalledWith("Retry-After", String(left * 60));
 
         // Another address has a budget of its own
         expect(() => createLimit(from("192.0.2.32"), response(), next)).not.toThrow();
 
         // And the first one again when the lifetime is over
-        vi.advanceTimersByTime(5 * MINUTE);
+        vi.advanceTimersByTime(left * MINUTE);
         expect(() => createLimit(from("192.0.2.31"), response(), next)).not.toThrow();
       });
 
       it("counts over the configured lifetime", async () => {
-        const enrollments = await withLifetime("3600");
-        const next = send(enrollments.createLimit, "192.0.2.33", 100);
-        expect(next).toHaveBeenCalledTimes(100);
+        const enrollments = await withLifetime("604800");
+        const next = send(enrollments.createLimit, "192.0.2.33", 1000);
+        expect(next).toHaveBeenCalledTimes(1000);
 
         // Past the default lifetime, and still inside the configured one
-        vi.advanceTimersByTime(20 * MINUTE);
+        vi.advanceTimersByTime(6 * 24 * 60 * MINUTE);
         expect(() =>
           enrollments.createLimit(from("192.0.2.33"), response(), next),
         ).toThrow(expect.objectContaining({ status: 429 }));
 
-        vi.advanceTimersByTime(31 * MINUTE);
+        vi.advanceTimersByTime(24 * 60 * MINUTE);
         expect(() =>
           enrollments.createLimit(from("192.0.2.33"), response(), next),
         ).not.toThrow();
+      });
+
+      it("takes a new address after 10000 others asked in the same lifetime", async () => {
+        const enrollments = await withLifetime("604800");
+        const next = vi.fn();
+        const ask = (address: string) =>
+          enrollments.createLimit(from(address), response(), next);
+        for (let n = 0; n < 10_000; n++) ask(`address-${n}`);
+
+        // Past the minute, whose budget counts no more than 10000 addresses
+        vi.advanceTimersByTime(MINUTE);
+        expect(() => ask("address-new")).not.toThrow();
+      });
+
+      it("gives a request with a nonce no budget of its own when by-address is off", () => {
+        send(createLimit, "192.0.2.35", 1000);
+        vi.advanceTimersByTime(MINUTE);
+
+        const req = Object.assign(from("192.0.2.35"), {
+          body: { pairingNonce: "a".repeat(64) },
+        });
+        expect(() => createLimit(req, response(), vi.fn())).toThrow(
+          expect.objectContaining({ status: 429 }),
+        );
       });
 
       it("keeps the limit of 10 a minute", () => {
@@ -1559,6 +1585,116 @@ describe("device enrollment", () => {
           expect.objectContaining({ status: 429 }),
         );
         expect(res.set).toHaveBeenCalledWith("Retry-After", "60");
+      });
+    });
+
+    describe("polls, per client address", () => {
+      it("allows 500 devices that poll every 5 seconds, and not without end", () => {
+        const req = {
+          headers: {},
+          socket: { remoteAddress: "192.0.2.36" },
+        } as unknown as Request;
+        const next = vi.fn();
+        // Each device polls 12 times in a minute, and once more at its edge
+        for (let sent = 0; sent < 500 * 13; sent++) pollLimit(req, mockResponse(), next);
+        expect(next).toHaveBeenCalledTimes(6500);
+
+        for (let sent = 6500; sent < 7500; sent++) pollLimit(req, mockResponse(), next);
+        expect(() => pollLimit(req, mockResponse(), next)).toThrow(
+          expect.objectContaining({ status: 429 }),
+        );
+      });
+    });
+
+    describe("an enrollment by address", () => {
+      const NONCE = "0123456789abcdef".repeat(4);
+      const withPairing = (seconds: string) => {
+        vi.stubEnv("ENROLLMENT_BY_ADDRESS", "true");
+        vi.stubEnv("ENROLLMENT_ADDRESS_ALLOW", "192.0.2.0/24");
+        vi.stubEnv("ENROLLMENT_PUBLIC_API_URL", "https://api.example.test");
+        vi.stubEnv("ENROLLMENT_PUBLIC_APP_URL", "https://app.example.test");
+        return withLifetime(seconds);
+      };
+      const secondsLeft = async () => {
+        const row = await testPrisma.deviceEnrollment.findFirstOrThrow({
+          where: { deviceId: DEVICE_ID },
+        });
+        return { status: row.status, left: (row.expiresAt.getTime() - Date.now()) / 1000 };
+      };
+
+      it.each([
+        ["", 900],
+        ["604800", 900],
+        ["60", 60],
+      ])("with ENROLLMENT_TTL_SECONDS=%j lives %d seconds, before and after the claim", async (ttl, seconds) => {
+        const enrollments = await withPairing(ttl);
+        const created = await call(
+          enrollments.Create,
+          bodyRequest({
+            deviceId: DEVICE_ID,
+            secretHash: SECRET_HASH,
+            pairingNonce: NONCE,
+          }),
+        );
+        const pending = await secondsLeft();
+        expect(pending.left).toBeGreaterThan(seconds - 30);
+        expect(pending.left).toBeLessThanOrEqual(seconds);
+
+        await testPrisma.deviceEnrollment.updateMany({
+          where: { deviceId: DEVICE_ID },
+          data: { expiresAt: new Date(Date.now() + 20_000) },
+        });
+        await enrollments.claimEnrollment(GOOGLE_ID, created._json.userCode, undefined, {
+          nonce: NONCE,
+          deviceId: DEVICE_ID,
+          signal: new AbortController().signal,
+        });
+
+        const approved = await secondsLeft();
+        expect(approved.status).toBe("approved");
+        expect(approved.left).toBeGreaterThan(seconds - 30);
+        expect(approved.left).toBeLessThanOrEqual(seconds);
+      });
+
+      it("leaves the lifetime of a device's own enrollment as it is", async () => {
+        const enrollments = await withPairing("604800");
+        await call(
+          enrollments.Create,
+          bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH }),
+        );
+        expect((await secondsLeft()).left).toBeGreaterThan(604_800 - 30);
+      });
+
+      it("has a budget of 100 requests in 15 minutes, apart from the others", async () => {
+        const enrollments = await withPairing("");
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          const next = vi.fn();
+          const ask = (body: object) =>
+            enrollments.createLimit(
+              {
+                body,
+                headers: {},
+                socket: { remoteAddress: "192.0.2.37" },
+              } as unknown as Request,
+              mockResponse(),
+              next,
+            );
+          const pairing = { pairingNonce: NONCE };
+          for (let sent = 0; sent < 100; sent++) {
+            if (sent > 0 && sent % 10 === 0) vi.advanceTimersByTime(60_000);
+            ask(pairing);
+          }
+          vi.advanceTimersByTime(60_000);
+          expect(() => ask(pairing)).toThrow(expect.objectContaining({ status: 429 }));
+          expect(() => ask({})).not.toThrow();
+
+          // 10 of the 15 minutes have passed
+          vi.advanceTimersByTime(5 * 60_000);
+          expect(() => ask(pairing)).not.toThrow();
+        } finally {
+          vi.useRealTimers();
+        }
       });
     });
   });

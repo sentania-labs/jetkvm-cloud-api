@@ -8,7 +8,7 @@ import {
   signIn,
   unsignedIdToken,
 } from "./helpers";
-import { spawnApi } from "./support";
+import { spawnApi, startApi } from "./support";
 
 // The APIs that a test starts to see them stop, should one start after all
 const started: { server: { kill(): void } }[] = [];
@@ -71,7 +71,26 @@ describe("device enrollment", () => {
     expect(expiresIn).toBeLessThanOrEqual(seconds * 1000 + 1000);
   });
 
-  it.each(["59", "86401", "15m"])(
+  it("gives an enrollment 48 hours when ENROLLMENT_TTL_SECONDS is not set", async () => {
+    const own = await startApi(ownApiEnv({ ENROLLMENT_TTL_SECONDS: undefined }));
+    started.push(own);
+
+    const created = await fetch(`${own.url}/devices/enrollments`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        deviceId: "e2e-enroll-default",
+        secretHash: sha256(Buffer.from("secret-default")),
+      }),
+    });
+
+    const { expiresAt } = await created.json();
+    const expiresIn = new Date(expiresAt).getTime() - Date.now();
+    expect(expiresIn).toBeGreaterThan((172_800 - 30) * 1000);
+    expect(expiresIn).toBeLessThanOrEqual(172_800 * 1000 + 1000);
+  });
+
+  it.each(["59", "604801", "15m"])(
     "does not start with ENROLLMENT_TTL_SECONDS=%s",
     async value => {
       // An API of its own, with the run's settings and this lifetime
@@ -80,7 +99,7 @@ describe("device enrollment", () => {
 
       expect(await own.exited).toBe(1);
       expect(own.output()).toContain(
-        `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 86400, got "${value}"`,
+        `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 604800, got "${value}"`,
       );
     },
   );
@@ -303,8 +322,15 @@ describe("device enrollment", () => {
         address,
       );
 
-    // 60 polls a minute are allowed for an address; the 61st is not
-    for (let i = 0; i < 60; i++) expect((await poll("192.0.2.20")).status).toBe(404);
+    // 7500 polls a minute are allowed for an address, 500 devices make 6000
+    const statuses: number[] = [];
+    for (let sent = 0; sent < 7500; sent += 100) {
+      const answers = await Promise.all(
+        Array.from({ length: 100 }, () => poll("192.0.2.20")),
+      );
+      statuses.push(...answers.map(answer => answer.status));
+    }
+    expect(statuses.filter(status => status !== 404)).toEqual([]);
     const limited = await poll("192.0.2.20");
     expect(limited.status).toBe(429);
     expect(limited.headers.get("retry-after")).toMatch(/^\d+$/);

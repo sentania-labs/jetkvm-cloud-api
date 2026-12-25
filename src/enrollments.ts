@@ -21,9 +21,10 @@ import { clientAddress, rateLimit } from "./rate-limit";
  * the request.
  */
 
-const DEFAULT_TTL_SECONDS = 15 * 60;
+// Long, as the user who claims the code may get to it days later
+const DEFAULT_TTL_SECONDS = 48 * 60 * 60;
 const MIN_TTL_SECONDS = 60;
-const MAX_TTL_SECONDS = 24 * 60 * 60;
+const MAX_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 /**
  * How long a pending enrollment lives, and how long an approved or rejected
@@ -45,6 +46,9 @@ export const enrollmentTtlSeconds = (value = process.env.ENROLLMENT_TTL_SECONDS)
 
 // Read once, when the module loads, so a bad value stops the API at startup
 const ENROLLMENT_TTL_SECONDS = enrollmentTtlSeconds();
+// An enrollment that a pairing call led to is claimed by that call or by nobody,
+// so one that is left over must not hold up the device for days
+const PAIRING_TTL_SECONDS = Math.min(ENROLLMENT_TTL_SECONDS, 15 * 60);
 const POLL_INTERVAL_SECONDS = 5;
 const MAX_ENROLLMENTS_PER_DEVICE = 3;
 
@@ -63,8 +67,13 @@ const MAX_SCREEN_BASE64_LENGTH = Math.ceil(MAX_SCREEN_BYTES / 3) * 4;
 const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
 // All rows, pending or decided, that have not expired
 const MAX_LIVE_ENROLLMENTS = 10_000;
-// Requests to create an enrollment, per client address and lifetime
-const MAX_CREATES_PER_LIFETIME = 100;
+// Requests to create an enrollment, per client address and lifetime: room for a
+// site with 500 devices behind one address, and a tenth of MAX_LIVE_ENROLLMENTS
+const MAX_CREATES_PER_LIFETIME = 1000;
+const MAX_PAIRING_CREATES_PER_LIFETIME = 100;
+// 500 devices behind one address that poll every POLL_INTERVAL_SECONDS make
+// 6000 requests a minute. The rest is for polls that bunch up.
+const MAX_POLLS_PER_MINUTE = 7500;
 
 const createPerMinute = rateLimit({
   windowMs: 60_000,
@@ -77,13 +86,26 @@ const createPerLifetime = rateLimit({
   windowMs: ENROLLMENT_TTL_SECONDS * 1000,
   max: MAX_CREATES_PER_LIFETIME,
   key: req => clientAddress(req),
+  // A window can last days. Refusing new addresses until one ends would keep
+  // devices out for as long, and the budget of a minute does refuse them.
+  whenFull: "forget-oldest",
+});
+// Their enrollments live shorter, so their budget comes back sooner
+const createPerPairingLifetime = rateLimit({
+  windowMs: PAIRING_TTL_SECONDS * 1000,
+  max: MAX_PAIRING_CREATES_PER_LIFETIME,
+  key: req => clientAddress(req),
 });
 // A request the first budget refuses does not count toward the second
 export const createLimit: express.RequestHandler = (req, res, next) =>
-  createPerMinute(req, res, () => createPerLifetime(req, res, next));
+  createPerMinute(req, res, () => {
+    // Without enrollment by address the nonce is ignored, and so it is here
+    const byPairing = PAIRING && req.body?.pairingNonce !== undefined;
+    (byPairing ? createPerPairingLifetime : createPerLifetime)(req, res, next);
+  });
 export const pollLimit = rateLimit({
   windowMs: 60_000,
-  max: 60,
+  max: MAX_POLLS_PER_MINUTE,
   key: req => clientAddress(req),
 });
 // A budget of its own, so that the polls of the devices behind an address
@@ -169,7 +191,11 @@ const isUniqueViolation = (e: unknown) =>
 // row: columns are UTC timestamps, and clock_timestamp() moves while a
 // statement waits on a lock, unlike now(), which is fixed at transaction start
 const DB_NOW = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC')`;
-const DB_EXPIRY = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC' + ${ENROLLMENT_TTL_SECONDS} * interval '1 second')`;
+/** A lifetime from now, for an enrollment with this nonce hash or with none. */
+const dbExpiry = (nonceHash: string | null) =>
+  Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC' + ${
+    nonceHash ? PAIRING_TTL_SECONDS : ENROLLMENT_TTL_SECONDS
+  } * interval '1 second')`;
 
 type Enrollment = {
   id: bigint;
@@ -282,7 +308,7 @@ export const Create = async (req: express.Request, res: express.Response) => {
         const [created] = await tx.$queryRaw<Enrollment[]>`
           INSERT INTO "DeviceEnrollment"
             ("deviceId", "secretHash", "userCode", "expiresAt", "screen", "pairingNonceHash")
-          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY}, ${image}, ${nonceHash})
+          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${dbExpiry(nonceHash)}, ${image}, ${nonceHash})
           RETURNING ${COLUMNS}`;
         return created;
       });
@@ -506,7 +532,7 @@ export const claimEnrollment = async (
 
       await tx.$executeRaw`
         UPDATE "DeviceEnrollment"
-        SET "status" = 'approved', "expiresAt" = ${DB_EXPIRY}, "screen" = NULL
+        SET "status" = 'approved', "expiresAt" = ${dbExpiry(enrollment.pairingNonceHash)}, "screen" = NULL
         WHERE "id" = ${enrollment.id}`;
       // The device's other codes are moot now, and what they show is not for
       // anyone but its owner
@@ -569,7 +595,7 @@ export const Reject = async (req: express.Request, res: express.Response) => {
         // As for a claim: the device has a lifetime from now to collect the answer
         await tx.$executeRaw`
           UPDATE "DeviceEnrollment"
-          SET "status" = 'rejected', "screen" = NULL, "expiresAt" = ${DB_EXPIRY}
+          SET "status" = 'rejected', "screen" = NULL, "expiresAt" = ${dbExpiry(null)}
           WHERE "id" = ${enrollment.id}`;
         return true;
       })
