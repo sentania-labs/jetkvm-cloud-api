@@ -107,6 +107,15 @@ const hashSecret = (secret: string) =>
 const hashMatches = (storedHash: string, secretHash: string) =>
   crypto.timingSafeEqual(Buffer.from(storedHash, "hex"), Buffer.from(secretHash, "hex"));
 
+/** What is stored of a pairing nonce. Null when the device sent none. */
+const pairingNonceHash = (nonce: unknown) => {
+  if (nonce === undefined) return null;
+  if (typeof nonce !== "string" || !/^[0-9a-f]{64}$/.test(nonce)) {
+    throw new UnprocessableEntityError("Invalid pairingNonce in body");
+  }
+  return hashSecret(nonce);
+};
+
 const generateUserCode = () => {
   let code = "";
   for (let i = 0; i < USER_CODE_LENGTH; i++) {
@@ -171,12 +180,17 @@ type Enrollment = {
   createdAt: Date;
   expiresAt: Date;
   hasScreen: boolean;
+  pairingNonceHash: string | null;
 };
 
 // Everything but the image, which is read only where it is served
 const COLUMNS = Prisma.sql`
   "id", "deviceId", "userCode", "secretHash", "status", "createdAt", "expiresAt",
-  "screen" IS NOT NULL AS "hasScreen"`;
+  "screen" IS NOT NULL AS "hasScreen", "pairingNonceHash"`;
+
+// What the routes that take a user code see. An enrollment that a pairing call
+// led to belongs to that call, and no code finds it (see claimEnrollment).
+const NOT_PAIRING = Prisma.sql`"pairingNonceHash" IS NULL`;
 
 const deleteExpired = (db: Prisma.TransactionClient | typeof prisma = prisma) =>
   db.$executeRaw`DELETE FROM "DeviceEnrollment" WHERE "expiresAt" <= ${DB_NOW}`;
@@ -198,7 +212,10 @@ const lockLive = async (tx: Prisma.TransactionClient, where: Prisma.Sql) => {
 };
 
 export const Create = async (req: express.Request, res: express.Response) => {
-  const { deviceId, secretHash, screen } = (req.body ?? {}) as Record<string, unknown>;
+  const { deviceId, secretHash, screen, pairingNonce } = (req.body ?? {}) as Record<
+    string,
+    unknown
+  >;
   if (
     typeof deviceId !== "string" ||
     !deviceId ||
@@ -210,6 +227,8 @@ export const Create = async (req: express.Request, res: express.Response) => {
     throw new UnprocessableEntityError("Invalid secretHash in body");
   }
   const image = decodeScreen(screen);
+  // Without enrollment by address no call has a nonce, and the field is unknown
+  const nonceHash = PAIRING ? pairingNonceHash(pairingNonce) : null;
 
   await deleteExpired();
 
@@ -236,9 +255,18 @@ export const Create = async (req: express.Request, res: express.Response) => {
           WHERE "deviceId" = ${deviceId} AND "expiresAt" > ${DB_NOW}`;
         const same = existing.find(e => e.secretHash === secretHash);
         if (same) {
+          if (same.pairingNonceHash !== nonceHash)
+            throw new ConflictError("Enrollment already requested in another way");
           if (same.status !== "pending")
             throw new ConflictError("Enrollment already decided");
           return same;
+        }
+        // One enrollment for each pairing call
+        if (
+          nonceHash &&
+          (await tx.deviceEnrollment.count({ where: { pairingNonceHash: nonceHash } })) > 0
+        ) {
+          throw new ConflictError("pairingNonce already used");
         }
         // Decided enrollments wait for the device to collect them: they do not count
         if (existing.filter(e => e.status === "pending").length >= MAX_ENROLLMENTS_PER_DEVICE) {
@@ -253,8 +281,8 @@ export const Create = async (req: express.Request, res: express.Response) => {
 
         const [created] = await tx.$queryRaw<Enrollment[]>`
           INSERT INTO "DeviceEnrollment"
-            ("deviceId", "secretHash", "userCode", "expiresAt", "screen")
-          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY}, ${image})
+            ("deviceId", "secretHash", "userCode", "expiresAt", "screen", "pairingNonceHash")
+          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY}, ${image}, ${nonceHash})
           RETURNING ${COLUMNS}`;
         return created;
       });
@@ -405,34 +433,26 @@ export const claimingUser = async (sub: string | undefined) => {
 };
 
 /**
- * The time that "createdAt" of an enrollment made from now on is not before,
- * from the clock and in the precision and time zone the column gets.
- */
-export const enrollmentClock = async () => {
-  const [{ now }] = await prisma.$queryRaw<{ now: string }[]>`
-    SELECT CURRENT_TIMESTAMP::timestamp(3)::text AS now`;
-  return now;
-};
-
-/**
- * Claims the enrollment a code stands for. With `made`, only one of that
- * device that was asked for since then: the code of any other is not found.
+ * Claims the enrollment a code stands for, if the device asked for it on its
+ * own. With `pairing`, claims the one enrollment that carries the nonce of
+ * that call instead: what the KVM answered does not select it, but has to
+ * match it. Neither can claim the other's.
  */
 export const claimEnrollment = async (
   sub: string | undefined,
   userCode: unknown,
   nameInput: unknown,
-  made?: { deviceId: string; since: string },
+  pairing?: { nonce: string; deviceId: string },
 ) => {
   if (!sub) throw new UnauthorizedError("Missing sub in token");
 
   const code = normalizeUserCode(userCode);
   const name = deviceName(nameInput);
   const user = await claimingUser(sub);
-  const claimable = made
-    ? Prisma.sql`"userCode" = ${code} AND "deviceId" = ${made.deviceId}
-        AND "createdAt" >= ${made.since}::timestamp(3)`
-    : Prisma.sql`"userCode" = ${code}`;
+  const nonceHash = pairing ? pairingNonceHash(pairing.nonce) : null;
+  const claimable = nonceHash
+    ? Prisma.sql`"pairingNonceHash" = ${nonceHash}`
+    : Prisma.sql`"userCode" = ${code} AND ${NOT_PAIRING}`;
 
   await deleteExpired();
   if (!code) throw new NotFoundError("Enrollment not found");
@@ -452,6 +472,15 @@ export const claimEnrollment = async (
       // finds what the first did. A code that expires meanwhile is not found.
       const enrollment = await lockLive(tx, claimable);
       if (!enrollment) return null;
+      if (
+        pairing &&
+        (!enrollment.pairingNonceHash ||
+          !hashMatches(enrollment.pairingNonceHash, hashSecret(pairing.nonce)) ||
+          enrollment.deviceId !== pairing.deviceId ||
+          enrollment.userCode !== code)
+      ) {
+        return null;
+      }
 
       if (enrollment.status === "approved") {
         // A repeat by the user who claimed it gets the same answer. Anyone
@@ -498,7 +527,7 @@ export const claimEnrollment = async (
     // The device was adopted after the check above; the claim rolled back
     if (!isUniqueViolation(e)) throw e;
     await prisma.deviceEnrollment.deleteMany({
-      where: { userCode: code, status: "pending" },
+      where: { userCode: code, status: "pending", pairingNonceHash: nonceHash },
     });
     claimed = "adopted";
   }
@@ -521,7 +550,10 @@ export const Reject = async (req: express.Request, res: express.Response) => {
   await deleteExpired();
   const rejected = code
     ? await prisma.$transaction(async tx => {
-        const enrollment = await lockLive(tx, Prisma.sql`"userCode" = ${code}`);
+        const enrollment = await lockLive(
+          tx,
+          Prisma.sql`"userCode" = ${code} AND ${NOT_PAIRING}`,
+        );
         if (enrollment?.status !== "pending") return false;
         // As for a claim: the device has a lifetime from now to collect the answer
         await tx.$executeRaw`
@@ -551,7 +583,7 @@ const findPending = async (code: string | null) => {
   const [enrollment] = await prisma.$queryRaw<Enrollment[]>`
     SELECT ${COLUMNS} FROM "DeviceEnrollment"
     WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
-      AND ${NOT_ADOPTED}`;
+      AND ${NOT_ADOPTED} AND ${NOT_PAIRING}`;
   return enrollment;
 };
 
@@ -576,7 +608,7 @@ export const Screen = async (req: express.Request, res: express.Response) => {
     ? await prisma.$queryRaw<{ screen: Uint8Array }[]>`
         SELECT "screen" FROM "DeviceEnrollment"
         WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
-          AND "screen" IS NOT NULL AND ${NOT_ADOPTED}`
+          AND "screen" IS NOT NULL AND ${NOT_ADOPTED} AND ${NOT_PAIRING}`
     : [];
   // No such code and a code without an image answer the same
   if (!enrollment) throw new NotFoundError("Enrollment not found");
@@ -611,7 +643,7 @@ export const List = async (req: express.Request, res: express.Response) => {
   await deleteExpired();
   const enrollments = await prisma.$queryRaw<Enrollment[]>`
     SELECT ${COLUMNS} FROM "DeviceEnrollment"
-    WHERE "status" = 'pending' AND "expiresAt" > ${DB_NOW}
+    WHERE "status" = 'pending' AND "expiresAt" > ${DB_NOW} AND ${NOT_PAIRING}
     ORDER BY "createdAt" DESC`;
 
   return res.json(

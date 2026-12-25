@@ -89,14 +89,18 @@ export class FakeKvm {
     return this.requests.filter(request => request.url === url);
   }
 
-  /** Asks the cloud to enrol the device, as the firmware does. */
-  async enroll() {
+  /**
+   * Asks the cloud to enrol the device, as the firmware does: with the nonce of
+   * the complete call that led to it, or without one when it asks on its own.
+   */
+  async enroll(pairingNonce?: string, secret = this.secret) {
     const response = await fetch(`${this.cloud()}/devices/enrollments`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-real-ip": this.deviceId },
       body: JSON.stringify({
         deviceId: this.deviceId,
-        secretHash: createHash("sha256").update(this.secret).digest("hex"),
+        secretHash: createHash("sha256").update(secret).digest("hex"),
+        pairingNonce,
       }),
     });
     return (await response.json()) as { userCode: string; expiresAt: string };
@@ -128,7 +132,7 @@ export class FakeKvm {
             ? proof.password === this.password
             : proof.pairingId === "pairing-1" && proof.code === this.code;
         if (!proven) return answer(403, { error: "wrong proof" });
-        const { userCode, expiresAt } = await this.enroll();
+        const { userCode, expiresAt } = await this.enroll(proof.pairingNonce);
         if (this.slowMs) await new Promise(done => setTimeout(done, this.slowMs));
         return answer(200, { deviceId: this.deviceId, userCode, expiresAt });
       }

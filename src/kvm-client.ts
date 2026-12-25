@@ -225,13 +225,19 @@ export type Proof =
   | { password: string }
   | { pairingId: string; code: string; setLocalPassword?: string };
 
-export const completePairing = async ({ address, port }: Kvm, proof: Proof) => {
+export const completePairing = async (
+  { address, port }: Kvm,
+  proof: Proof,
+  pairingNonce: string,
+) => {
   const { cloudApiUrl, cloudAppUrl, extraCaPem } = PAIRING!;
   const answer = await send(address, port, "complete", COMPLETE_TIMEOUT_MS, {
     ...proof,
     cloudApiUrl,
     cloudAppUrl,
     extraCaPem,
+    // The KVM sends it on with its own request, which ties that to this call
+    pairingNonce,
     // The enrollment is claimed at once, so nobody would look at the image
     sendScreen: false,
   });

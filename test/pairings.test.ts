@@ -558,6 +558,7 @@ describe("complete", () => {
         cloudApiUrl: API_URL,
         cloudAppUrl: APP_URL,
         extraCaPem: ca.cert,
+        pairingNonce: expect.stringMatching(/^[0-9a-f]{64}$/),
         sendScreen: false,
       },
     ]);
@@ -672,20 +673,27 @@ describe("complete", () => {
     const { userCode } = await earlier.enroll();
     // Asks during the call
     const meanwhile = (await kvmAt()).kvm;
+    const second = (await kvmAt()).kvm;
 
     const answers = [
+      // The id and the code of one and the same device, asked for meanwhile
+      async () => ({ ...(await second.enroll()), deviceId: second.deviceId }),
+      async (kvm: FakeKvm, nonce: string) => {
+        await kvm.enroll(nonce);
+        return { deviceId: second.deviceId, userCode: (await second.enroll()).userCode };
+      },
       async () => ({ deviceId: earlier.deviceId, userCode }),
       async (kvm: FakeKvm) => ({ deviceId: kvm.deviceId, userCode }),
-      async (kvm: FakeKvm) => {
-        await kvm.enroll();
+      async (kvm: FakeKvm, nonce: string) => {
+        await kvm.enroll(nonce);
         return { deviceId: kvm.deviceId, userCode };
       },
       async (kvm: FakeKvm) => ({ ...(await meanwhile.enroll()), deviceId: kvm.deviceId }),
     ];
     for (const answer of answers) {
       const { kvm, address } = await kvmAt({ authMode: "password" });
-      kvm.on["/cloud/pairing/complete"] = async (_req, res) =>
-        res.end(JSON.stringify(await answer(kvm)));
+      kvm.on["/cloud/pairing/complete"] = async (_req, res, body) =>
+        res.end(JSON.stringify(await answer(kvm, JSON.parse(body).pairingNonce)));
       const response = await complete({ address, password: kvm.password });
       expect(response.status).toBe(502);
       expect((await response.json()).error).toBe("claim_failed");
@@ -694,9 +702,55 @@ describe("complete", () => {
     expect(await testPrisma.device.count({ where: { id: { startsWith: PREFIX } } })).toBe(
       0,
     );
-    for (const { deviceId } of [earlier, meanwhile]) {
+    for (const { deviceId } of [earlier, meanwhile, second]) {
       const rows = await testPrisma.deviceEnrollment.findMany({ where: { deviceId } });
       expect(rows.map(row => row.status)).toEqual(["pending"]);
+    }
+  });
+
+  it("gives each of two users at one address only what their own call led to", async () => {
+    const [one, two] = [await newUser(), await newUser()];
+    const { kvm, address } = await kvmAt({ authMode: "password" });
+    const { password } = kvm;
+    // Two devices behind the address, one for each call. The answers wait for
+    // each other, and with `crossed` each names what the other call led to.
+    const both = async (crossed: boolean) => {
+      const made: { deviceId: string; userCode: string }[] = [];
+      kvm.on["/cloud/pairing/complete"] = async (_req, res, body) => {
+        const { pairingNonce } = JSON.parse(body);
+        const at = made.push({ deviceId: "", userCode: "" }) - 1;
+        const device = new FakeKvm(`${PREFIX}${crossed}-${at}`, () => apiUrl);
+        const { userCode } = await device.enroll(pairingNonce);
+        made[at] = { deviceId: device.deviceId, userCode };
+        await vi.waitFor(() => {
+          expect(made.filter(({ userCode }) => userCode)).toHaveLength(2);
+        });
+        res.end(JSON.stringify(made[crossed ? 1 - at : at]));
+      };
+      const responses = await Promise.all(
+        [one, two].map(user => complete({ address, password }, user)),
+      );
+      return Promise.all(
+        responses.map(async res => ({ status: res.status, body: await res.json() })),
+      );
+    };
+
+    for (const { status, body } of await both(true)) {
+      expect([status, body.error]).toEqual([502, "claim_failed"]);
+    }
+    expect(await testPrisma.device.count({ where: { id: { startsWith: PREFIX } } })).toBe(
+      0,
+    );
+
+    const answers = await both(false);
+    expect(new Set(answers.map(({ body }) => body.deviceId)).size).toBe(2);
+    for (const [at, user] of [one, two].entries()) {
+      const { deviceId } = answers[at].body;
+      const device = await testPrisma.device.findUnique({
+        where: { id: deviceId },
+        include: { user: true },
+      });
+      expect(device?.user.googleId).toBe(user);
     }
   });
 
@@ -825,4 +879,93 @@ describe("complete", () => {
       );
     },
   );
+});
+
+describe("an enrollment that carries a pairing nonce", () => {
+  const NONCE = "0123456789abcdef".repeat(4);
+  const enrollments = (route: string, body?: object) =>
+    fetch(`${apiUrl}/devices/enrollments${route}`, {
+      method: body ? "POST" : "GET",
+      headers: { "content-type": "application/json", "x-test-user": OWNER },
+      body: body && JSON.stringify(body),
+    });
+  const device = () => new FakeKvm(`${PREFIX}nonce-${++lastAddress}`, () => apiUrl);
+
+  it("is out of reach of every route that takes a code, and of the list", async () => {
+    vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
+    try {
+      const paired = device();
+      const own = device();
+      const { userCode } = await paired.enroll(NONCE);
+      const { userCode: ownCode } = await own.enroll();
+      expect(userCode).toMatch(/^[A-Z]{4}-[A-Z]{4}$/);
+
+      expect((await enrollments("/claim", { userCode })).status).toBe(404);
+      expect((await enrollments("/reject", { userCode })).status).toBe(404);
+      expect((await enrollments(`/lookup?userCode=${userCode}`)).status).toBe(404);
+      expect((await enrollments(`/screen?userCode=${userCode}`)).status).toBe(404);
+      const list: { userCode: string }[] = await (await enrollments("")).json();
+      const codes = list.map(entry => entry.userCode);
+      expect(codes).toContain(ownCode);
+      expect(codes).not.toContain(userCode);
+      expect(JSON.stringify(list)).not.toMatch(/nonce(?!-)/i);
+
+      // It is still there for its call, and the device's own is as before
+      const { deviceId } = paired;
+      expect(
+        await testPrisma.deviceEnrollment.findFirst({ where: { deviceId } }),
+      ).toMatchObject({
+        status: "pending",
+        // Not the nonce itself
+        pairingNonceHash: createHash("sha256").update(NONCE).digest("hex"),
+      });
+      expect((await enrollments("/claim", { userCode: ownCode })).status).toBe(200);
+      expect(await testPrisma.device.count({ where: { id: deviceId } })).toBe(0);
+    } finally {
+      vi.stubEnv("ENROLLMENT_PENDING_LIST", undefined);
+    }
+  });
+
+  it("answers 422 for a nonce that is not 64 lower-case hex characters", async () => {
+    const deviceId = `${PREFIX}malformed`;
+    const secretHash = createHash("sha256").update(deviceId).digest("hex");
+    for (const pairingNonce of [
+      "",
+      NONCE.slice(1),
+      `${NONCE}0`,
+      NONCE.toUpperCase(),
+      `${NONCE}\n`,
+      "g".repeat(64),
+      1,
+      null,
+      [NONCE],
+    ]) {
+      // Each from an address of its own, as an address may ask 10 times a minute
+      const response = await fetch(`${apiUrl}/devices/enrollments`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-real-ip": `nonce-${Math.random()}`,
+        },
+        body: JSON.stringify({ deviceId, secretHash, pairingNonce }),
+      });
+      expect([pairingNonce, response.status]).toEqual([pairingNonce, 422]);
+    }
+    expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(0);
+  });
+
+  it("is one for each nonce, and does not change how it was asked for", async () => {
+    const first = device();
+    expect((await first.enroll(NONCE)).userCode).toBeTruthy();
+    // The device repeats its request
+    expect((await first.enroll(NONCE)).userCode).toBeTruthy();
+    // The same request on its own, and another device with the nonce
+    expect(await first.enroll()).toMatchObject({ name: "ConflictError" });
+    expect(await device().enroll(NONCE)).toMatchObject({ name: "ConflictError" });
+    expect(
+      await testPrisma.deviceEnrollment.count({
+        where: { deviceId: { startsWith: PREFIX } },
+      }),
+    ).toBe(1);
+  });
 });

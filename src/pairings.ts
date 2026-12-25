@@ -1,11 +1,7 @@
+import { randomBytes } from "crypto";
 import express from "express";
 import * as jose from "jose";
-import {
-  claimEnrollment,
-  claimingUser,
-  deviceName,
-  enrollmentClock,
-} from "./enrollments";
+import { claimEnrollment, claimingUser, deviceName } from "./enrollments";
 import { ConflictError, NotFoundError, UnprocessableEntityError } from "./errors";
 import { parseIp, parseRange, toIp, type Ip } from "./ip";
 import {
@@ -303,15 +299,15 @@ export const Complete = async (req: express.Request, res: express.Response) => {
 
     // While the KVM is asked, its own request for an enrollment arrives here:
     // nothing is locked and no transaction is open until it has answered
-    const since = await enrollmentClock();
-    const enrolled = await completePairing(kvm, proof);
+    const nonce = randomBytes(32).toString("hex");
+    const enrolled = await completePairing(kvm, proof, nonce);
     if (typeof enrolled === "string") return enrolled;
 
-    // The KVM could name the code of any device. Only an enrollment that was
-    // made during this call, by the device it says it is, is claimed.
+    // The KVM could name the code of any device. Only the enrollment that was
+    // asked for with this call's nonce is claimed.
     const { deviceId, userCode } = enrolled;
     try {
-      const claimed = await claimEnrollment(sub, userCode, name, { deviceId, since });
+      const claimed = await claimEnrollment(sub, userCode, name, { nonce, deviceId });
       res.json(claimed);
     } catch (e) {
       if (e instanceof NotFoundError) return "claim_failed";
