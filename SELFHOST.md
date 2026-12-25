@@ -115,6 +115,34 @@ only when it expires.
 - An address can cancel 60 times a minute, counted apart from its polls.
 - It has no setting. It needs 0004, and so 0003 and 0002.
 
+`0006-feat-devices-add-a-device-by-its-address.patch` lets a signed-in user
+add a JetKVM from the web app by its IP address. The cloud calls the device on
+its own web port and passes on a proof that the user may adopt it: the code
+that the device then shows on its display, or its local password. The device
+checks the proof, takes this cloud's address and CA, and enrolls itself as
+with a user code; the cloud claims that enrollment for the user at once. It
+needs a device firmware with the matching patch.
+
+- Off by default: without `ENROLLMENT_BY_ADDRESS=true` the three routes
+  `POST /devices/pairings/probe`, `/devices/pairings` and
+  `/devices/pairings/complete` do not exist and nothing else changes.
+- With it on, `ENROLLMENT_ADDRESS_ALLOW` (CIDRs, an address is written as
+  `/32`), `ENROLLMENT_PUBLIC_API_URL` and `ENROLLMENT_PUBLIC_APP_URL` are
+  required, and the API does not start when a setting is missing or malformed.
+  `ENROLLMENT_ADDRESS_PORTS` (at most 4, `80,443` by default) and
+  `ENROLLMENT_CA_FILE` (the CA a device needs for this cloud) are optional.
+  See the README.
+- Every signed-in user can then make this server send requests to the
+  addresses in the allow list, so keep the list to the networks that hold the
+  devices. The server calls only those addresses and ports, follows no
+  redirect, holds at most 32 connections for this, and lets users take turns.
+- A complete call claims only the enrollment that carries its own nonce. Such
+  an enrollment cannot be claimed, listed or looked up by its code.
+- It adds one migration, a nullable column with a unique index. The limits are
+  per process: with several instances each one counts for itself.
+- The enrollment by user code and the adoption from the device's page are
+  unchanged. It needs 0005, and so 0004, 0003 and 0002.
+
 To check a patch against a new `dev` or new PR heads, run
 `bash .github/selfhost/merge-prs.sh /tmp/inputs.txt` in a clean throwaway clone
 of the fork: it leaves the merged and patched tree checked out. To change the
@@ -126,7 +154,8 @@ Without 0001, upstream ignores `UI_DEFAULT_VERSION`; without 0002, the
 without 0003, enrollments live 15 minutes whatever `ENROLLMENT_TTL_SECONDS`
 says; without 0004, `screen` in a request is ignored, and the lookup and
 screen routes and the second migration are gone; without 0005, the cancel
-route is gone and a withdrawn enrollment stays until it expires. A patch that
+route is gone and a withdrawn enrollment stays until it expires; without 0006,
+the pairing routes and the third migration are gone. A patch that
 another needs goes only together with that other one.
 
 ## Retiring it

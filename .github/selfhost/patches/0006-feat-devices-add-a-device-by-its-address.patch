@@ -1,0 +1,3485 @@
+From 4cbcdf4b1eefa5f2adca274c4474b7c623902255 Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 23:48:09 -0600
+Subject: [PATCH] feat(devices): add a device to the cloud by its address
+
+A signed-in user can add a JetKVM from the web app by its IP address. The
+cloud calls the device on its own web port and passes on a proof that the
+user may adopt it: the code the device then shows, or its local password.
+The device checks the proof, takes the cloud's address and CA, and enrolls
+itself over TLS as with a user code; the cloud claims that enrollment for
+the user at once.
+
+- Off by default; the routes do not exist then. ENROLLMENT_BY_ADDRESS,
+  ENROLLMENT_ADDRESS_ALLOW (required CIDRs), ENROLLMENT_ADDRESS_PORTS (at
+  most 4), ENROLLMENT_PUBLIC_API_URL, ENROLLMENT_PUBLIC_APP_URL and
+  ENROLLMENT_CA_FILE. The API does not start when one is missing or
+  malformed.
+- POST /devices/pairings/probe, /devices/pairings and
+  /devices/pairings/complete, with a session.
+- A complete call claims only the enrollment that carries its own nonce
+  (stored as a hash in a new nullable column), with the device id and code
+  that the device answered. Such an enrollment cannot be claimed, listed or
+  looked up by its code.
+- Calls go only to addresses in the allow list and to the listed ports,
+  without redirects; at most 32 connections in all, users take turns, and
+  the calls end with the client's connection.
+- The existing enrollment by user code and the adoption from the device's
+  page are unchanged.
+---
+ .env.example                                  |   14 +
+ README.md                                     |   36 +-
+ e2e/pairings.test.ts                          |  224 ++++
+ .../migration.sql                             |    5 +
+ prisma/schema.prisma                          |   18 +-
+ src/enrollments.ts                            |  124 +-
+ src/index.ts                                  |   17 +
+ src/ip.ts                                     |   74 ++
+ src/kvm-client.ts                             |  268 ++++
+ src/pairing-config.ts                         |  181 +++
+ src/pairings.ts                               |  410 ++++++
+ src/rate-limit.ts                             |    7 +-
+ test/fake-kvm.ts                              |  143 +++
+ test/kvm-network.cjs                          |   33 +
+ test/pairing-config.test.ts                   |  256 ++++
+ test/pairings-off.test.ts                     |   80 ++
+ test/pairings-ports.test.ts                   |   83 ++
+ test/pairings.test.ts                         | 1134 +++++++++++++++++
+ 18 files changed, 3076 insertions(+), 31 deletions(-)
+ create mode 100644 e2e/pairings.test.ts
+ create mode 100644 prisma/migrations/20261224230000_add_enrollment_pairing_nonce/migration.sql
+ create mode 100644 src/ip.ts
+ create mode 100644 src/kvm-client.ts
+ create mode 100644 src/pairing-config.ts
+ create mode 100644 src/pairings.ts
+ create mode 100644 test/fake-kvm.ts
+ create mode 100644 test/kvm-network.cjs
+ create mode 100644 test/pairing-config.test.ts
+ create mode 100644 test/pairings-off.test.ts
+ create mode 100644 test/pairings-ports.test.ts
+ create mode 100644 test/pairings.test.ts
+
+diff --git a/.env.example b/.env.example
+index 3833423..1ee6aee 100644
+--- a/.env.example
++++ b/.env.example
+@@ -64,3 +64,17 @@ ENROLLMENT_PENDING_LIST=
+ 
+ # How long a device enrollment lives, in seconds (60 to 86400). Leave empty for the default, 900.
+ ENROLLMENT_TTL_SECONDS=
++
++# Let signed-in users add a JetKVM by its IP address: this server then calls that
++# address. Off unless set to "true". See "Enrollment by address" in README.md.
++ENROLLMENT_BY_ADDRESS=
++# Required when on: the CIDRs this server may call, split by comma (e.g. 192.0.2.0/24)
++ENROLLMENT_ADDRESS_ALLOW=
++# The ports it may call, at most 4, split by comma. Leave empty for the default, 80,443.
++ENROLLMENT_ADDRESS_PORTS=
++# Required when on: the https:// addresses of this cloud's API and web app, as a JetKVM reaches them
++ENROLLMENT_PUBLIC_API_URL=
++ENROLLMENT_PUBLIC_APP_URL=
++# A PEM file with the CA certificates a JetKVM needs to verify those addresses.
++# Leave empty when they have publicly trusted certificates.
++ENROLLMENT_CA_FILE=
+diff --git a/README.md b/README.md
+index d293a83..57bf1d0 100644
+--- a/README.md
++++ b/README.md
+@@ -79,14 +79,14 @@ A device with no browser can ask to be enrolled. It shows a short user code, a s
+ 
+ | Route | Auth | |
+ | --- | --- | --- |
+-| `POST /devices/enrollments` | none | Body `{ deviceId, secretHash, screen? }`, the hash being the hex SHA-256 of the device's secret and `screen` a base64 JPEG of at most 64 KiB. Answers `201 { userCode, expiresAt, interval }`; `409` if the device exists, `422` for a malformed body, `429` past 3 pending enrollments for the device or 10000 live enrollments in all. |
++| `POST /devices/enrollments` | none | Body `{ deviceId, secretHash, screen?, pairingNonce? }`, the hash being the hex SHA-256 of the device's secret and `screen` a base64 JPEG of at most 64 KiB; for `pairingNonce` see [enrollment by address](#enrollment-by-address). Answers `201 { userCode, expiresAt, interval }`; `409` if the device exists, `422` for a malformed body, `429` past 3 pending enrollments for the device or 10000 live enrollments in all. |
+ | `POST /devices/enrollments/poll` | none | Body `{ deviceId, secret }`. Answers `{ status: "pending" }`, then `{ status: "approved", secretToken, googleClientId, oidcIssuer, googleIdentity }` or `{ status: "rejected" }`. `googleClientId` and `oidcIssuer` are those of the cloud's login provider, as `POST /devices/token` answers them, and `googleIdentity` is `<googleClientId>:<googleId of the claiming user>`, the device's owner identity. The provider is discovered before the token is created, so an unreachable provider answers an error and loses nothing. The token is created on the first approved poll, and every later poll with the secret gets the same answer until the enrollment expires, so a device that lost the response can ask again. `404` for an unknown or expired enrollment or a wrong secret. |
+ | `POST /devices/enrollments/cancel` | none | Body `{ deviceId, secret }`, as for poll. The device withdraws its enrollment: a pending or rejected one is deleted, with its screen image, and the answer is `204`. `409` if it is already approved, and the device should poll to collect its token; `404` as for poll; `422` for a malformed body. |
+ | `POST /devices/enrollments/claim` | session | Body `{ userCode, name? }`. Adds the device to the caller's account, removes the device's other enrollments and answers `{ deviceId, name }`; the same user repeating the claim gets the same answer. `404` for an unknown or expired code, or one another user already claimed; `409` if the device is adopted. |
+ | `POST /devices/enrollments/reject` | session | Body `{ userCode }`. Answers `204`; `404` as for claim. |
+ | `GET /devices/enrollments/lookup?userCode=` | session | What a pending code stands for, `{ deviceId, createdAt, expiresAt, hasScreen }`, without claiming it. `404` as for claim, and when the device has been adopted meanwhile. |
+ | `GET /devices/enrollments/screen?userCode=` | session | The screen image of a pending code, as `image/jpeg`. `404` as for lookup, and when the enrollment has no image. |
+-| `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`. |
++| `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`, and `byAddress: true` with it when [enrollment by address](#enrollment-by-address) is on. |
+ | `GET /devices/enrollments` | session | The pending enrollments, `{ deviceId, userCode, createdAt, expiresAt, hasScreen }` each. `404` unless `ENROLLMENT_PENDING_LIST=true`. |
+ 
+ Enrollments expire after 15 minutes by default (an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). A device that gives up tells the cloud with cancel, so its code stops answering lookup, screen, claim and the pending list at once, not only when it expires; its other enrollments, made with other secrets, stay. Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim, reject, lookup and screen together per user, with `429`. Poll and cancel each allow 60 requests a minute per client address, counted apart, so the polls of the devices behind one address do not keep one of them from cancelling. A client address can ask for an enrollment 10 times a minute and 100 times per enrollment lifetime (15 minutes by default), so one address cannot fill the 10000 live enrollments on its own.
+@@ -100,6 +100,38 @@ A device may send `screen`, a still image of the screen of the computer it is pl
+ 
+ `ENROLLMENT_PENDING_LIST` is off by default. When it is on, every signed-in user can see the device id, the code and, through the code, the screen image of every pending enrollment, so turn it on only where every user is trusted, such as a self-hosted install.
+ 
++### Enrollment by address
++
++A signed-in user can also add a JetKVM from the web app by its IP address. The cloud calls the device on its own web port and passes on a proof that the user may adopt it: the code that the device then shows, or its local password. The device checks the proof, asks this cloud to be enrolled as above, and the cloud claims that enrollment for the user. The device's credential still only travels from the device's own poll. This needs firmware that has the pairing routes, and a cloud that can reach the devices.
++
++It is off by default, and the routes below then do not exist. With it on, every signed-in user can make this server send requests inside the allow list, so keep the list to the networks that hold your devices.
++
++| Setting | |
++| --- | --- |
++| `ENROLLMENT_BY_ADDRESS` | `true` turns it on. |
++| `ENROLLMENT_ADDRESS_ALLOW` | Required. The CIDRs the server may call, separated by commas, such as `192.0.2.0/24`. |
++| `ENROLLMENT_ADDRESS_PORTS` | The ports it may call, at most 4, `80,443` by default. It speaks TLS on 443 and plain HTTP on every other port. |
++| `ENROLLMENT_PUBLIC_API_URL`, `ENROLLMENT_PUBLIC_APP_URL` | Required. The `https://` addresses of this cloud that a device is told to use. |
++| `ENROLLMENT_CA_FILE` | A PEM file with up to 16 CA certificates that a device needs to verify these addresses. It is sent to the devices, so the server does not start if it holds another kind of PEM block, such as a private key, or a certificate that is not a CA. |
++
++The API does not start if one of these is missing or malformed.
++
++| Route (session) | |
++| --- | --- |
++| `POST /devices/pairings/probe` | Body `{ addresses }`, a list of addresses, ranges such as `192.0.2.1-192.0.2.9` and CIDRs, 256 addresses at most. Answers `[{ address, reachable, supported, authMode, adopted, pending, isSetup, reason? }]`, with `null` for what is not known. `reason` says why the device cannot be paired: `adopted`, `pending`, `unreachable`, `unsupported` or `not_allowed`. |
++| `POST /devices/pairings` | Body `{ address }`. Answers `201 { pairingId, mode: "code", expiresAt }` when the device now shows a code, or `200 { mode: "password" }` when it has a local password; nothing was started then. |
++| `POST /devices/pairings/complete` | Body `{ address, pairingId, code, setLocalPassword?, name? }` or `{ address, password, name? }`. Answers `{ deviceId, name }`. `setLocalPassword` is for a device that was never set up. |
++
++Errors of these routes have an `error` next to `name` and `message`: `403` `not_allowed` or `wrong_proof`; `409` `adopted`, `pending` or `unsupported`; `422` `invalid` when the device did not accept the request; `429` `rate_limited` by the device or `busy`; `502` `unreachable`, `cloud_unreachable`, `cloud_tls` or `claim_failed`; `504` `timeout`, with `retryable: true`. A malformed body gets `422`, and a limit of this server `429`, without `error`.
++
++- Each complete call sends the device a random `pairingNonce`, 64 lower-case hex characters, which the device repeats in its own `POST /devices/enrollments`. The call claims only the enrollment that carries its nonce, and only if the device id and the code the device answered match it. Such an enrollment cannot be found, claimed or rejected with its code, nor is it in the pending list, and a call cannot claim an enrollment without the nonce. The cloud stores a hash of the nonce and no route returns it.
++- Addresses are literal IPs in their canonical spelling only. Loopback, link-local, multicast, cloud metadata and the server's own addresses are refused even inside the allow list. The server cannot know the address of a proxy or container host in front of it, so leave those out of the list.
++- No redirect is followed. What does not answer like a JetKVM is `unreachable`, after the same 3 seconds, whatever the cause. A complete call waits up to 20 seconds, because the device first makes its own request to this cloud; a reverse proxy in front of the API must allow that.
++- When the client goes away, the server hangs up on the device and claims nothing. A complete call that ends without a claim, for whatever reason, removes the enrollment it led to, so the user can start again. If the device asks only after that, its enrollment stays until it expires and nobody can claim it.
++- 8 addresses are probed at a time, for all users together, who take turns address by address, so 256 addresses with nothing on them take about 96 seconds. A web app should send a large range in parts. 8 pairing calls run at a time as well. The ports of an address are tried together, over at most 16 connections for probes and 16 for pairing calls, so with 3 or 4 ports fewer addresses are called at a time.
++- For each user: one probe and 4 pairing calls at a time, 1024 probed addresses and 300 pairing calls a minute, and 10 pairing calls a minute for one address. The limits are per process: with several instances of the API, each one counts on its own, so a user gets the full limits, and the 8 addresses at a time, from every instance. Each device's own request for an enrollment counts toward the limit of its client address, so set `REAL_IP_HEADER` if devices reach the API through a proxy, or no more than 10 can be paired a minute.
++- A device's certificate cannot be verified, since it signs its own, and without TLS on the device the code or the password crosses the network as it does for a local login. Passwords are not stored or logged.
++
+ ## Self-Hosting
+ 
+ You can run your own JetKVM cloud. One container serves the API and the web
+diff --git a/e2e/pairings.test.ts b/e2e/pairings.test.ts
+new file mode 100644
+index 0000000..8fdfc82
+--- /dev/null
++++ b/e2e/pairings.test.ts
+@@ -0,0 +1,224 @@
++import { afterAll, beforeAll, beforeEach, describe, expect, inject, it } from "vitest";
++import { FakeKvm } from "../test/fake-kvm";
++import { api, db, ownApiEnv, sessionCookie, providerIdToken, signIn } from "./helpers";
++import { spawnApi, startApi } from "./support";
++
++/*
++ * Enrollment by address: an API of its own with the feature on, and fake KVMs.
++ * test/kvm-network.cjs, loaded into that API, leads the documentation addresses
++ * to them, as the API never calls loopback. The run's main API has the feature
++ * off, so the rest of the suite checks that nothing changed there.
++ */
++
++const PUBLIC = {
++  ENROLLMENT_PUBLIC_API_URL: "https://api.e2e.test",
++  ENROLLMENT_PUBLIC_APP_URL: "https://app.e2e.test",
++};
++
++const OPEN = "192.0.2.10";
++const LOCKED = "192.0.2.11";
++const SLOW = "192.0.2.12";
++const REDIRECTING = "192.0.2.13";
++const OUTSIDE = "198.51.100.10";
++
++let own: Awaited<ReturnType<typeof startApi>>;
++let kvms: Record<string, FakeKvm>;
++const started: { server: { kill(): void } }[] = [];
++
++beforeAll(async () => {
++  kvms = Object.fromEntries(
++    [OPEN, LOCKED, SLOW, REDIRECTING, OUTSIDE].map(address => [
++      address,
++      new FakeKvm(`e2e-pair-${address}`, () => own.url),
++    ]),
++  );
++  kvms[LOCKED].authMode = "password";
++  Object.assign(kvms[SLOW], { authMode: "password", slowMs: 4000 });
++  kvms[REDIRECTING].on["/device/status"] = (_req, res) =>
++    res.writeHead(302, { location: `http://${OUTSIDE}/device/status` }).end();
++
++  const network: Record<string, number> = {};
++  for (const [address, kvm] of Object.entries(kvms)) {
++    network[`${address}:80`] = await kvm.listen();
++  }
++  // With one database connection, a complete call that kept it while the KVM is
++  // asked would leave none for the KVM's own request, and never end
++  const database = new URL(inject("databaseUrl"));
++  database.searchParams.set("connection_limit", "1");
++  own = await startApi(
++    ownApiEnv({
++      ...PUBLIC,
++      DATABASE_URL: database.toString(),
++      ENROLLMENT_BY_ADDRESS: "true",
++      ENROLLMENT_ADDRESS_ALLOW: "192.0.2.0/24",
++      KVM_NETWORK: JSON.stringify(network),
++    }),
++    ["-r", "./test/kvm-network.cjs"],
++  );
++});
++
++afterAll(() => {
++  own?.server.kill();
++  started.forEach(api => api.server.kill());
++  Object.values(kvms ?? {}).forEach(kvm => kvm.close());
++});
++
++beforeEach(async () => {
++  await db.deviceEnrollment.deleteMany({
++    where: { deviceId: { startsWith: "e2e-pair-" } },
++  });
++  await db.device.deleteMany({ where: { id: { startsWith: "e2e-pair-" } } });
++  await db.user.deleteMany({ where: { googleId: { startsWith: "e2e-pair-" } } });
++});
++
++/** A signed-in user's calls. */
++async function user(sub: string) {
++  const { cookie } = await signIn({ sub, email: `${sub}@e2e.test` }, {}, own.url);
++  return async (path: string, body?: object) => {
++    const response = await fetch(`${own.url}/devices${path}`, {
++      method: body ? "POST" : "GET",
++      headers: { "content-type": "application/json", cookie },
++      body: body && JSON.stringify(body),
++    });
++    return { status: response.status, body: await response.json() };
++  };
++}
++
++const ownerOf = async (address: string) => {
++  const device = await db.device.findUnique({
++    where: { id: kvms[address].deviceId },
++    include: { user: true },
++  });
++  return device?.user.googleId;
++};
++
++describe("enrollment by address", () => {
++  it("probes a range, and pairs one KVM with its code and one with its password", async () => {
++    const call = await user("e2e-pair-alice");
++    expect((await call("/enrollments/settings")).body).toEqual({
++      pendingList: false,
++      byAddress: true,
++    });
++
++    const probed = await call("/pairings/probe", {
++      addresses: [`${OPEN}-${LOCKED}`, OUTSIDE],
++    });
++    expect(probed.status).toBe(200);
++    expect(probed.body).toMatchObject([
++      { address: OPEN, supported: true, authMode: "noPassword" },
++      { address: LOCKED, supported: true, authMode: "password" },
++      { address: OUTSIDE, reachable: false, reason: "not_allowed" },
++    ]);
++
++    const pairing = await call("/pairings", { address: OPEN });
++    expect(pairing).toMatchObject({ status: 201, body: { mode: "code" } });
++    const { pairingId } = pairing.body;
++    const wrong = await call("/pairings/complete", {
++      address: OPEN,
++      pairingId,
++      code: "ZZZZ-ZZZZ",
++    });
++    expect(wrong).toMatchObject({ status: 403, body: { error: "wrong_proof" } });
++    expect(await ownerOf(OPEN)).toBeUndefined();
++    const { code } = kvms[OPEN];
++    expect(
++      await call("/pairings/complete", {
++        address: OPEN,
++        pairingId,
++        code,
++        name: "Rack 1",
++      }),
++    ).toEqual({ status: 200, body: { deviceId: kvms[OPEN].deviceId, name: "Rack 1" } });
++    expect(await ownerOf(OPEN)).toBe("e2e-pair-alice");
++
++    expect(await call("/pairings", { address: LOCKED })).toEqual({
++      status: 200,
++      body: { mode: "password" },
++    });
++    const { password, deviceId, secret } = kvms[LOCKED];
++    expect(await call("/pairings/complete", { address: LOCKED, password })).toEqual({
++      status: 200,
++      body: { deviceId, name: null },
++    });
++    expect(await ownerOf(LOCKED)).toBe("e2e-pair-alice");
++    expect(own.output()).not.toContain(password);
++
++    // The KVM collects its credential as after any other claim
++    const poll = await fetch(`${own.url}/devices/enrollments/poll`, {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify({ deviceId, secret }),
++    });
++    expect(await poll.json()).toMatchObject({
++      status: "approved",
++      secretToken: expect.stringMatching(/^[0-9a-f]{40}$/),
++    });
++  });
++
++  it("takes the KVM's own request while a slow complete call is open", async () => {
++    const call = await user("e2e-pair-bob");
++    const { password } = kvms[SLOW];
++    const completing = call("/pairings/complete", { address: SLOW, password });
++    const other = await call("/enrollments/settings");
++    expect(other.status).toBe(200);
++    expect((await completing).status).toBe(200);
++    expect(await ownerOf(SLOW)).toBe("e2e-pair-bob");
++  });
++
++  it("follows no redirect and calls nothing outside the allow list", async () => {
++    const call = await user("e2e-pair-carol");
++    const { body } = await call("/pairings/probe", { addresses: [REDIRECTING] });
++    expect(body).toMatchObject([{ reachable: false, reason: "unreachable" }]);
++    for (const [path, proof] of [
++      ["/pairings", {}],
++      ["/pairings/complete", { password: "x" }],
++    ] as const) {
++      expect(await call(path, { address: OUTSIDE, ...proof })).toMatchObject({
++        status: 403,
++        body: { error: "not_allowed" },
++      });
++    }
++    expect(kvms[OUTSIDE].requests).toEqual([]);
++  });
++
++  it("needs a session", async () => {
++    const response = await fetch(`${own.url}/devices/pairings/probe`, { method: "POST" });
++    expect(response.status).toBe(401);
++  });
++
++  it("is off by default: the routes do not exist", async () => {
++    const cookie = sessionCookie({
++      id_token: await providerIdToken({ sub: "e2e-pair-dave" }),
++    });
++    for (const path of ["/probe", "", "/complete"]) {
++      const response = await api(`/devices/pairings${path}`, {
++        method: "POST",
++        headers: { "content-type": "application/json", cookie },
++        body: JSON.stringify({ address: OPEN, addresses: [OPEN], password: "x" }),
++      });
++      expect(response.status).toBe(404);
++    }
++  });
++
++  it.each([
++    [{}, "ENROLLMENT_BY_ADDRESS needs ENROLLMENT_ADDRESS_ALLOW"],
++    [
++      { ENROLLMENT_ADDRESS_ALLOW: "kvm.example.test" },
++      "ENROLLMENT_ADDRESS_ALLOW must be",
++    ],
++    [
++      {
++        ENROLLMENT_ADDRESS_ALLOW: "192.0.2.0/24",
++        ENROLLMENT_PUBLIC_API_URL: "http://a.test",
++      },
++      "ENROLLMENT_PUBLIC_API_URL must be",
++    ],
++  ])("does not start with %j", async (env, message) => {
++    const refused = await spawnApi(
++      ownApiEnv({ ...PUBLIC, ENROLLMENT_BY_ADDRESS: "true", ...env }),
++    );
++    started.push(refused);
++    expect(await refused.exited).toBe(1);
++    expect(refused.output()).toContain(message);
++  });
++});
+diff --git a/prisma/migrations/20261224230000_add_enrollment_pairing_nonce/migration.sql b/prisma/migrations/20261224230000_add_enrollment_pairing_nonce/migration.sql
+new file mode 100644
+index 0000000..bcda42f
+--- /dev/null
++++ b/prisma/migrations/20261224230000_add_enrollment_pairing_nonce/migration.sql
+@@ -0,0 +1,5 @@
++-- AlterTable
++ALTER TABLE "DeviceEnrollment" ADD COLUMN "pairingNonceHash" TEXT;
++
++-- CreateIndex
++CREATE UNIQUE INDEX "DeviceEnrollment_pairingNonceHash_key" ON "DeviceEnrollment"("pairingNonceHash");
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 11b7dc3..9cd0b22 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -38,14 +38,16 @@ model Device {
+ // A device asked the cloud to enrol it and waits for a signed-in user to claim
+ // its user code. Only the hash of the device's secret is stored.
+ model DeviceEnrollment {
+-  id         BigInt   @id @default(autoincrement())
+-  deviceId   String
+-  userCode   String   @unique // 8 characters, stored without the dash
+-  secretHash String // lowercase hex SHA-256 of the device's secret
+-  status     String   @default("pending") // "pending", "approved" or "rejected"
+-  createdAt  DateTime @default(now())
+-  expiresAt  DateTime
+-  screen     Bytes? // JPEG of the screen the device sees, kept while the enrollment is pending
++  id               BigInt   @id @default(autoincrement())
++  deviceId         String
++  userCode         String   @unique // 8 characters, stored without the dash
++  secretHash       String // lowercase hex SHA-256 of the device's secret
++  status           String   @default("pending") // "pending", "approved" or "rejected"
++  createdAt        DateTime @default(now())
++  expiresAt        DateTime
++  screen           Bytes? // JPEG of the screen the device sees, kept while the enrollment is pending
++  // hex SHA-256 of the nonce of the pairing call that led to it; null when the device asked on its own
++  pairingNonceHash String?  @unique
+ 
+   @@unique([deviceId, secretHash])
+   @@index([expiresAt])
+diff --git a/src/enrollments.ts b/src/enrollments.ts
+index 044308e..076c10d 100644
+--- a/src/enrollments.ts
++++ b/src/enrollments.ts
+@@ -11,6 +11,7 @@ import {
+   UnprocessableEntityError,
+ } from "./errors";
+ import { oidcProvider } from "./oidc-config";
++import { PAIRING } from "./pairing-config";
+ import { clientAddress, rateLimit } from "./rate-limit";
+ 
+ /**
+@@ -106,6 +107,15 @@ const hashSecret = (secret: string) =>
+ const hashMatches = (storedHash: string, secretHash: string) =>
+   crypto.timingSafeEqual(Buffer.from(storedHash, "hex"), Buffer.from(secretHash, "hex"));
+ 
++/** What is stored of a pairing nonce. Null when the device sent none. */
++const pairingNonceHash = (nonce: unknown) => {
++  if (nonce === undefined) return null;
++  if (typeof nonce !== "string" || !/^[0-9a-f]{64}$/.test(nonce)) {
++    throw new UnprocessableEntityError("Invalid pairingNonce in body");
++  }
++  return hashSecret(nonce);
++};
++
+ const generateUserCode = () => {
+   let code = "";
+   for (let i = 0; i < USER_CODE_LENGTH; i++) {
+@@ -170,12 +180,17 @@ type Enrollment = {
+   createdAt: Date;
+   expiresAt: Date;
+   hasScreen: boolean;
++  pairingNonceHash: string | null;
+ };
+ 
+ // Everything but the image, which is read only where it is served
+ const COLUMNS = Prisma.sql`
+   "id", "deviceId", "userCode", "secretHash", "status", "createdAt", "expiresAt",
+-  "screen" IS NOT NULL AS "hasScreen"`;
++  "screen" IS NOT NULL AS "hasScreen", "pairingNonceHash"`;
++
++// What the routes that take a user code see. An enrollment that a pairing call
++// led to belongs to that call, and no code finds it (see claimEnrollment).
++const NOT_PAIRING = Prisma.sql`"pairingNonceHash" IS NULL`;
+ 
+ const deleteExpired = (db: Prisma.TransactionClient | typeof prisma = prisma) =>
+   db.$executeRaw`DELETE FROM "DeviceEnrollment" WHERE "expiresAt" <= ${DB_NOW}`;
+@@ -197,7 +212,10 @@ const lockLive = async (tx: Prisma.TransactionClient, where: Prisma.Sql) => {
+ };
+ 
+ export const Create = async (req: express.Request, res: express.Response) => {
+-  const { deviceId, secretHash, screen } = (req.body ?? {}) as Record<string, unknown>;
++  const { deviceId, secretHash, screen, pairingNonce } = (req.body ?? {}) as Record<
++    string,
++    unknown
++  >;
+   if (
+     typeof deviceId !== "string" ||
+     !deviceId ||
+@@ -209,6 +227,8 @@ export const Create = async (req: express.Request, res: express.Response) => {
+     throw new UnprocessableEntityError("Invalid secretHash in body");
+   }
+   const image = decodeScreen(screen);
++  // Without enrollment by address no call has a nonce, and the field is unknown
++  const nonceHash = PAIRING ? pairingNonceHash(pairingNonce) : null;
+ 
+   await deleteExpired();
+ 
+@@ -235,10 +255,19 @@ export const Create = async (req: express.Request, res: express.Response) => {
+           WHERE "deviceId" = ${deviceId} AND "expiresAt" > ${DB_NOW}`;
+         const same = existing.find(e => e.secretHash === secretHash);
+         if (same) {
++          if (same.pairingNonceHash !== nonceHash)
++            throw new ConflictError("Enrollment already requested in another way");
+           if (same.status !== "pending")
+             throw new ConflictError("Enrollment already decided");
+           return same;
+         }
++        // One enrollment for each pairing call
++        if (
++          nonceHash &&
++          (await tx.deviceEnrollment.count({ where: { pairingNonceHash: nonceHash } })) > 0
++        ) {
++          throw new ConflictError("pairingNonce already used");
++        }
+         // Decided enrollments wait for the device to collect them: they do not count
+         if (existing.filter(e => e.status === "pending").length >= MAX_ENROLLMENTS_PER_DEVICE) {
+           throw new TooManyRequestsError("Too many pending enrollments for this device");
+@@ -252,8 +281,8 @@ export const Create = async (req: express.Request, res: express.Response) => {
+ 
+         const [created] = await tx.$queryRaw<Enrollment[]>`
+           INSERT INTO "DeviceEnrollment"
+-            ("deviceId", "secretHash", "userCode", "expiresAt", "screen")
+-          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY}, ${image})
++            ("deviceId", "secretHash", "userCode", "expiresAt", "screen", "pairingNonceHash")
++          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY}, ${image}, ${nonceHash})
+           RETURNING ${COLUMNS}`;
+         return created;
+       });
+@@ -388,18 +417,43 @@ export const Cancel = async (req: express.Request, res: express.Response) => {
+   return res.status(204).send();
+ };
+ 
+-export const Claim = async (req: express.Request, res: express.Response) => {
+-  const { sub } = jose.decodeJwt(req.session?.id_token);
+-  if (!sub) throw new UnauthorizedError("Missing sub in token");
+-
+-  const { userCode, name } = (req.body ?? {}) as Record<string, unknown>;
+-  const code = normalizeUserCode(userCode);
++/** The name in a body for a claimed device, or undefined. */
++export const deviceName = (name: unknown) => {
+   if (name !== undefined && (typeof name !== "string" || name.length > MAX_NAME_LENGTH)) {
+     throw new UnprocessableEntityError("Invalid name in body");
+   }
++  return name;
++};
+ 
++export const claimingUser = async (sub: string | undefined) => {
++  if (!sub) throw new UnauthorizedError("Missing sub in token");
+   const user = await prisma.user.findUnique({ where: { googleId: sub } });
+   if (!user) throw new UnauthorizedError("Unknown user");
++  return user;
++};
++
++/**
++ * Claims the enrollment a code stands for, if the device asked for it on its
++ * own. With `pairing`, claims the one enrollment that carries the nonce of
++ * that call instead: what the KVM answered does not select it, but has to
++ * match it. Neither can claim the other's. A call whose signal has aborted
++ * claims nothing.
++ */
++export const claimEnrollment = async (
++  sub: string | undefined,
++  userCode: unknown,
++  nameInput: unknown,
++  pairing?: { nonce: string; deviceId: string; signal: AbortSignal },
++) => {
++  if (!sub) throw new UnauthorizedError("Missing sub in token");
++
++  const code = normalizeUserCode(userCode);
++  const name = deviceName(nameInput);
++  const user = await claimingUser(sub);
++  const nonceHash = pairing ? pairingNonceHash(pairing.nonce) : null;
++  const claimable = nonceHash
++    ? Prisma.sql`"pairingNonceHash" = ${nonceHash}`
++    : Prisma.sql`"userCode" = ${code} AND ${NOT_PAIRING}`;
+ 
+   await deleteExpired();
+   if (!code) throw new NotFoundError("Enrollment not found");
+@@ -411,14 +465,24 @@ export const Claim = async (req: express.Request, res: express.Response) => {
+       // claim that wins removes the device's other enrollments, and two claims
+       // of two of its codes would otherwise wait for each other's row
+       const [found] = await tx.$queryRaw<{ deviceId: string }[]>`
+-        SELECT "deviceId" FROM "DeviceEnrollment" WHERE "userCode" = ${code}`;
++        SELECT "deviceId" FROM "DeviceEnrollment" WHERE ${claimable}`;
+       if (!found) return null;
+       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${found.deviceId}, 0))`;
+ 
+       // Of two claims of one code, the second waits on the row here and then
+       // finds what the first did. A code that expires meanwhile is not found.
+-      const enrollment = await lockLive(tx, Prisma.sql`"userCode" = ${code}`);
++      const enrollment = await lockLive(tx, claimable);
+       if (!enrollment) return null;
++      if (
++        pairing &&
++        (pairing.signal.aborted ||
++          !enrollment.pairingNonceHash ||
++          !hashMatches(enrollment.pairingNonceHash, hashSecret(pairing.nonce)) ||
++          enrollment.deviceId !== pairing.deviceId ||
++          enrollment.userCode !== code)
++      ) {
++        return null;
++      }
+ 
+       if (enrollment.status === "approved") {
+         // A repeat by the user who claimed it gets the same answer. Anyone
+@@ -465,7 +529,7 @@ export const Claim = async (req: express.Request, res: express.Response) => {
+     // The device was adopted after the check above; the claim rolled back
+     if (!isUniqueViolation(e)) throw e;
+     await prisma.deviceEnrollment.deleteMany({
+-      where: { userCode: code, status: "pending" },
++      where: { userCode: code, status: "pending", pairingNonceHash: nonceHash },
+     });
+     claimed = "adopted";
+   }
+@@ -473,7 +537,22 @@ export const Claim = async (req: express.Request, res: express.Response) => {
+   if (!claimed) throw new NotFoundError("Enrollment not found");
+   if (claimed === "adopted") throw new ConflictError("Device already adopted");
+ 
+-  return res.json(claimed);
++  return claimed;
++};
++
++/**
++ * Removes the enrollment a pairing call led to and did not claim. Nothing else
++ * can claim it, so it would only keep the device waiting until it expires.
++ */
++export const withdrawPairing = (nonce: string) =>
++  prisma.deviceEnrollment.deleteMany({
++    where: { pairingNonceHash: hashSecret(nonce), status: "pending" },
++  });
++
++export const Claim = async (req: express.Request, res: express.Response) => {
++  const { sub } = jose.decodeJwt(req.session?.id_token);
++  const { userCode, name } = (req.body ?? {}) as Record<string, unknown>;
++  return res.json(await claimEnrollment(sub, userCode, name));
+ };
+ 
+ export const Reject = async (req: express.Request, res: express.Response) => {
+@@ -482,7 +561,10 @@ export const Reject = async (req: express.Request, res: express.Response) => {
+   await deleteExpired();
+   const rejected = code
+     ? await prisma.$transaction(async tx => {
+-        const enrollment = await lockLive(tx, Prisma.sql`"userCode" = ${code}`);
++        const enrollment = await lockLive(
++          tx,
++          Prisma.sql`"userCode" = ${code} AND ${NOT_PAIRING}`,
++        );
+         if (enrollment?.status !== "pending") return false;
+         // As for a claim: the device has a lifetime from now to collect the answer
+         await tx.$executeRaw`
+@@ -512,7 +594,7 @@ const findPending = async (code: string | null) => {
+   const [enrollment] = await prisma.$queryRaw<Enrollment[]>`
+     SELECT ${COLUMNS} FROM "DeviceEnrollment"
+     WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
+-      AND ${NOT_ADOPTED}`;
++      AND ${NOT_ADOPTED} AND ${NOT_PAIRING}`;
+   return enrollment;
+ };
+ 
+@@ -537,7 +619,7 @@ export const Screen = async (req: express.Request, res: express.Response) => {
+     ? await prisma.$queryRaw<{ screen: Uint8Array }[]>`
+         SELECT "screen" FROM "DeviceEnrollment"
+         WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
+-          AND "screen" IS NOT NULL AND ${NOT_ADOPTED}`
++          AND "screen" IS NOT NULL AND ${NOT_ADOPTED} AND ${NOT_PAIRING}`
+     : [];
+   // No such code and a code without an image answer the same
+   if (!enrollment) throw new NotFoundError("Enrollment not found");
+@@ -558,7 +640,11 @@ export const Screen = async (req: express.Request, res: express.Response) => {
+ const pendingListEnabled = () => process.env.ENROLLMENT_PENDING_LIST === "true";
+ 
+ export const Settings = async (req: express.Request, res: express.Response) => {
+-  return res.json({ pendingList: pendingListEnabled() });
++  return res.json({
++    pendingList: pendingListEnabled(),
++    // Absent when off, so the answer is then what it was without the feature
++    ...(PAIRING && { byAddress: true }),
++  });
+ };
+ 
+ export const List = async (req: express.Request, res: express.Response) => {
+@@ -568,7 +654,7 @@ export const List = async (req: express.Request, res: express.Response) => {
+   await deleteExpired();
+   const enrollments = await prisma.$queryRaw<Enrollment[]>`
+     SELECT ${COLUMNS} FROM "DeviceEnrollment"
+-    WHERE "status" = 'pending' AND "expiresAt" > ${DB_NOW}
++    WHERE "status" = 'pending' AND "expiresAt" > ${DB_NOW} AND ${NOT_PAIRING}
+     ORDER BY "createdAt" DESC`;
+ 
+   return res.json(
+diff --git a/src/index.ts b/src/index.ts
+index 9d40ba8..c504bdc 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -8,6 +8,7 @@ import "./env";
+ 
+ import * as Devices from "./devices";
+ import * as Enrollments from "./enrollments";
++import * as Pairings from "./pairings";
+ import * as OIDC from "./oidc";
+ import * as Webrtc from "./webrtc";
+ import * as Releases from "./releases";
+@@ -20,6 +21,7 @@ import { baseUrl, bucketName, r2Configured, s3Client } from "./s3";
+ import { createReleaseSyncRunner, scheduleReleaseSync } from "./release-sync";
+ import { initializeWebRTCSignaling } from "./webrtc-signaling";
+ import { cloudUi } from "./ui";
++import { PAIRING } from "./pairing-config";
+ 
+ declare global {
+   namespace NodeJS {
+@@ -60,6 +62,14 @@ declare global {
+       RELEASE_SYNC_TOKEN?: string;
+       ENROLLMENT_PENDING_LIST?: string;
+       ENROLLMENT_TTL_SECONDS?: string;
++
++      // Enrollment by address. See src/pairing-config.ts and the README.
++      ENROLLMENT_BY_ADDRESS?: string;
++      ENROLLMENT_ADDRESS_ALLOW?: string;
++      ENROLLMENT_ADDRESS_PORTS?: string;
++      ENROLLMENT_PUBLIC_API_URL?: string;
++      ENROLLMENT_PUBLIC_APP_URL?: string;
++      ENROLLMENT_CA_FILE?: string;
+     }
+   }
+ }
+@@ -163,6 +173,13 @@ app.get("/devices/enrollments/lookup", authenticated, Enrollments.userLimit, Enr
+ app.get("/devices/enrollments/screen", authenticated, Enrollments.userLimit, Enrollments.Screen);
+ app.get("/devices/enrollments/settings", authenticated, Enrollments.Settings);
+ app.get("/devices/enrollments", authenticated, Enrollments.List);
++if (PAIRING) {
++  app.post("/devices/pairings/probe", authenticated, Pairings.probeLimit, Pairings.Probe);
++  app.post("/devices/pairings", authenticated, Pairings.pairLimit, Pairings.Start);
++  app.post("/devices/pairings/complete", authenticated, Pairings.pairLimit, Pairings.Complete);
++  // Also gets the errors of the body parsers above for these paths
++  app.use("/devices/pairings", Pairings.hideErrors);
++}
+ app.get("/devices/:id", authenticated, Devices.Retrieve);
+ app.post("/devices/token", Devices.Token);
+ app.put("/devices/:id", authenticated, Devices.Update);
+diff --git a/src/ip.ts b/src/ip.ts
+new file mode 100644
+index 0000000..7aa5d0a
+--- /dev/null
++++ b/src/ip.ts
+@@ -0,0 +1,74 @@
++import { isIPv6 } from "net";
++
++/** A literal IP address. `text` is its one accepted spelling. */
++export type Ip = { family: 4 | 6; value: bigint; text: string };
++
++/** The addresses from `first` to `last`, both included. */
++export type IpRange = { family: 4 | 6; first: bigint; last: bigint };
++
++const formatIp = (family: 4 | 6, value: bigint) => {
++  if (family === 4) {
++    return [24n, 16n, 8n, 0n].map(shift => (value >> shift) & 0xffn).join(".");
++  }
++  const groups = value.toString(16).padStart(32, "0").match(/.{4}/g)!;
++  // The URL parser writes an IPv6 address the way RFC 5952 asks for
++  return new URL(`http://[${groups.join(":")}]`).hostname.slice(1, -1);
++};
++
++export const toIp = (family: 4 | 6, value: bigint): Ip => ({
++  family,
++  value,
++  text: formatIp(family, value),
++});
++
++/**
++ * Reads an address in its canonical spelling, and nothing else: no names, no
++ * decimal, octal, hex or shortened IPv4, no leading zeros, no zone ID, no IPv6
++ * with a dotted IPv4 part, in capitals or not fully shortened. What is
++ * compared with the allow list is then what the socket connects to, however
++ * the resolver of the system reads the other spellings.
++ */
++export const parseIp = (text: string): Ip | null => {
++  const octets = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text)?.slice(1);
++  if (octets) {
++    if (octets.some(octet => Number(octet) > 255)) return null;
++    const ip = toIp(
++      4,
++      octets.reduce((value, octet) => value * 256n + BigInt(octet), 0n),
++    );
++    return ip.text === text ? ip : null;
++  }
++
++  if (!/^[0-9a-f:]{2,39}$/.test(text) || !isIPv6(text)) return null;
++  const [head, tail] = text.split("::").map(half => half.split(":").filter(Boolean));
++  const groups = tail
++    ? [...head, ...Array(8 - head.length - tail.length).fill("0"), ...tail]
++    : head;
++  const ip = toIp(6, BigInt(`0x${groups.map(group => group.padStart(4, "0")).join("")}`));
++  return ip.text === text ? ip : null;
++};
++
++/** Reads an address, a range "first-last" or a CIDR whose host bits are zero. */
++export const parseRange = (text: string): IpRange | null => {
++  const cidr = /^([^/]+)\/(0|[1-9]\d{0,2})$/.exec(text);
++  if (cidr) {
++    const ip = parseIp(cidr[1]);
++    const hostBits = ip && (ip.family === 4 ? 32 : 128) - Number(cidr[2]);
++    if (!ip || hostBits === null || hostBits < 0) return null;
++    const size = 1n << BigInt(hostBits);
++    if (ip.value % size !== 0n) return null;
++    return { family: ip.family, first: ip.value, last: ip.value + size - 1n };
++  }
++
++  const ends = text.split("-");
++  if (ends.length > 2) return null;
++  const first = parseIp(ends[0]);
++  const last = parseIp(ends[ends.length - 1]);
++  if (!first || !last || first.family !== last.family || first.value > last.value) {
++    return null;
++  }
++  return { family: first.family, first: first.value, last: last.value };
++};
++
++export const inRange = (ip: Ip, range: IpRange) =>
++  ip.family === range.family && ip.value >= range.first && ip.value <= range.last;
+diff --git a/src/kvm-client.ts b/src/kvm-client.ts
+new file mode 100644
+index 0000000..9777823
+--- /dev/null
++++ b/src/kvm-client.ts
+@@ -0,0 +1,268 @@
++import * as http from "http";
++import * as https from "https";
++import { setTimeout as sleep } from "timers/promises";
++import { z } from "zod";
++import { parseIp } from "./ip";
++import { isCallable, PAIRING } from "./pairing-config";
++
++/**
++ * Calls a KVM at an address that a user typed. This is the only code that
++ * does, and it is closed by construction: an address of the allow list, a port
++ * of the settings, one of four fixed requests, no redirects, and an answer of
++ * which only the checked fields leave this file. The KVM is not trusted: it
++ * may be anything that listens there.
++ */
++
++const REQUESTS = {
++  status: { method: "GET", path: "/device/status" },
++  pairing: { method: "GET", path: "/cloud/pairing" },
++  start: { method: "POST", path: "/cloud/pairing/start" },
++  complete: { method: "POST", path: "/cloud/pairing/complete" },
++} as const;
++
++const CALL_TIMEOUT_MS = 3_000;
++// The KVM answers complete only after its own request to this cloud returned
++const COMPLETE_TIMEOUT_MS = 20_000;
++const MAX_ANSWER_BYTES = 16 * 1024;
++const MAX_HEADER_BYTES = 8 * 1024;
++
++/** `json` is undefined when the body is not JSON. */
++type Answer = { status: number; json: unknown };
++
++/**
++ * One request. "failed" is every way to get no usable HTTP answer, on purpose
++ * without a reason. "timeout" is a KVM that was connected and did not finish
++ * its answer in time; its connection is closed, which tells it to give up. So
++ * is that of a call whose signal aborts, which is "failed".
++ */
++const send = (
++  address: string,
++  port: number,
++  request: keyof typeof REQUESTS,
++  timeoutMs: number,
++  signal: AbortSignal,
++  body?: object,
++): Promise<Answer | "failed" | "timeout"> => {
++  // Checked where the socket is opened, whatever the callers checked before
++  const ip = parseIp(address);
++  if (!PAIRING || !ip || !isCallable(ip, PAIRING) || !PAIRING.ports.includes(port)) {
++    throw new Error("Refused to call an address that is not allowed");
++  }
++
++  if (signal.aborted) return Promise.resolve("failed");
++  return new Promise(resolve => {
++    const payload = body && JSON.stringify(body);
++    const options: https.RequestOptions = {
++      ...REQUESTS[request],
++      host: ip.text,
++      port,
++      family: ip.family,
++      // A connection of its own, so nothing here is shared with other requests
++      agent: false,
++      maxHeaderSize: MAX_HEADER_BYTES,
++      headers: payload
++        ? {
++            "content-type": "application/json",
++            "content-length": Buffer.byteLength(payload),
++          }
++        : {},
++    };
++    const tls = port === 443;
++    const req = tls
++      ? https.request({
++          ...options,
++          // A KVM signs its own certificate, and the user gave an address, so
++          // there is nothing to verify it against. This is for this request
++          // only: it must not reach an agent or a request to anything else.
++          rejectUnauthorized: false,
++        })
++      : http.request(options);
++
++    const finish = (result: Answer | "failed" | "timeout") => {
++      clearTimeout(connecting);
++      clearTimeout(answering);
++      signal.removeEventListener("abort", abort);
++      resolve(result);
++      req.destroy();
++    };
++    const abort = () => finish("failed");
++    signal.addEventListener("abort", abort);
++    const connecting = setTimeout(finish, Math.min(CALL_TIMEOUT_MS, timeoutMs), "failed");
++    // For the headers and the body together, so a slow trickle does not extend it
++    const answering = setTimeout(finish, timeoutMs, "timeout");
++
++    // Stays for the errors that come after the result
++    req.on("error", () => finish("failed"));
++    req.on("close", () => finish("failed"));
++    req.on("upgrade", () => finish("failed"));
++    req.on("socket", socket =>
++      socket.once(tls ? "secureConnect" : "connect", () => clearTimeout(connecting)),
++    );
++    req.on("response", res => {
++      const chunks: Buffer[] = [];
++      let size = 0;
++      res.on("error", () => finish("failed"));
++      res.on("data", (chunk: Buffer) => {
++        size += chunk.length;
++        if (size > MAX_ANSWER_BYTES) return finish("failed");
++        chunks.push(chunk);
++      });
++      res.on("end", () => {
++        let json: unknown;
++        try {
++          json = JSON.parse(Buffer.concat(chunks).toString("utf8"));
++        } catch {
++          // left undefined
++        }
++        finish({ status: res.statusCode ?? 0, json });
++      });
++    });
++    req.end(payload);
++  });
++};
++
++const statusAnswer = z.object({ isSetup: z.boolean() });
++const pairingAnswer = z.object({
++  supported: z.literal(true),
++  authMode: z.enum(["", "noPassword", "password"]),
++  adopted: z.boolean(),
++  pending: z.boolean(),
++});
++const startAnswer = z.object({
++  pairingId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
++  expiresAt: z
++    .string()
++    .max(64)
++    .refine(value => !Number.isNaN(Date.parse(value)))
++    .transform(value => new Date(value).toISOString()),
++});
++const completeAnswer = z.object({
++  deviceId: z.string().regex(/^[\x20-\x7e]{1,128}$/),
++  userCode: z.string().max(16),
++});
++
++/** The body of a 200, reduced to the fields of the schema. */
++const read = <T>(
++  answer: Answer | "failed" | "timeout",
++  schema: z.ZodType<T>,
++  status = 200,
++) => {
++  if (typeof answer === "string" || answer.status !== status) return undefined;
++  return schema.safeParse(answer.json).data;
++};
++
++export type Kvm = {
++  address: string;
++  port: number;
++  isSetup: boolean;
++  /** Undefined when the firmware has no pairing routes. */
++  pairing?: z.infer<typeof pairingAnswer>;
++};
++
++const askPort = async (
++  address: string,
++  port: number,
++  until: number,
++  signal: AbortSignal,
++) => {
++  // Every firmware has this one, so anything else that listens is left alone after it
++  const status = read(
++    await send(address, port, "status", CALL_TIMEOUT_MS, signal),
++    statusAnswer,
++  );
++  const left = until - performance.now();
++  if (!status || left <= 0) return undefined;
++  const answer = await send(address, port, "pairing", left, signal);
++  if (typeof answer === "string") return undefined;
++  const kvm: Kvm = { address, port, ...status, pairing: read(answer, pairingAnswer) };
++  return kvm;
++};
++
++/**
++ * The KVM at the address, on the port to talk to it: 443 when it serves TLS.
++ * Undefined for all else, after the same time each time, so neither the
++ * answer nor how long it took tells a closed port from a filtered one or from
++ * another service.
++ */
++export const findKvm = async (
++  address: string,
++  signal: AbortSignal,
++): Promise<Kvm | undefined> => {
++  // Not the wall clock, which can be set back meanwhile
++  const until = performance.now() + CALL_TIMEOUT_MS;
++  const found = (
++    await Promise.all(PAIRING!.ports.map(port => askPort(address, port, until, signal)))
++  ).filter((kvm): kvm is Kvm => kvm !== undefined);
++  const rank = (kvm: Kvm) => (kvm.pairing ? 2 : 0) + (kvm.port === 443 ? 1 : 0);
++  const [best] = found.sort((a, b) => rank(b) - rank(a));
++  if (!best) {
++    const left = Math.max(0, until - performance.now());
++    // Rejects when the signal aborts: nobody is left to hide the time from
++    await sleep(left, undefined, { signal }).catch(() => {});
++  }
++  return best;
++};
++
++export type Refusal =
++  | "adopted"
++  | "pending"
++  | "wrong_proof"
++  | "rate_limited"
++  | "invalid"
++  | "cloud_unreachable"
++  | "cloud_tls"
++  | "timeout"
++  | "unreachable";
++
++/** Why a KVM did not do what it was asked: one of ours, never its own words. */
++const refusal = (answer: Answer | "failed" | "timeout"): Refusal => {
++  if (answer === "timeout") return "timeout";
++  if (answer === "failed") return "unreachable";
++  const error = z.object({ error: z.string() }).safeParse(answer.json).data?.error;
++  switch (answer.status) {
++    case 400:
++    case 422:
++      return "invalid";
++    case 403:
++      return "wrong_proof";
++    case 409:
++      return error === "adopted" || error === "pending" ? error : "unreachable";
++    case 429:
++      return "rate_limited";
++    case 502:
++      return error === "cloud_unreachable" || error === "cloud_tls"
++        ? error
++        : "unreachable";
++    default:
++      return "unreachable";
++  }
++};
++
++export const startPairing = async ({ address, port }: Kvm, signal: AbortSignal) => {
++  const answer = await send(address, port, "start", CALL_TIMEOUT_MS, signal, {});
++  return read(answer, startAnswer, 201) ?? refusal(answer);
++};
++
++export type Proof =
++  | { password: string }
++  | { pairingId: string; code: string; setLocalPassword?: string };
++
++export const completePairing = async (
++  { address, port }: Kvm,
++  proof: Proof,
++  pairingNonce: string,
++  signal: AbortSignal,
++) => {
++  const { cloudApiUrl, cloudAppUrl, extraCaPem } = PAIRING!;
++  const answer = await send(address, port, "complete", COMPLETE_TIMEOUT_MS, signal, {
++    ...proof,
++    cloudApiUrl,
++    cloudAppUrl,
++    extraCaPem,
++    // The KVM sends it on with its own request, which ties that to this call
++    pairingNonce,
++    // The enrollment is claimed at once, so nobody would look at the image
++    sendScreen: false,
++  });
++  return read(answer, completeAnswer) ?? refusal(answer);
++};
+diff --git a/src/pairing-config.ts b/src/pairing-config.ts
+new file mode 100644
+index 0000000..adc6519
+--- /dev/null
++++ b/src/pairing-config.ts
+@@ -0,0 +1,181 @@
++import { X509Certificate } from "crypto";
++import { readFileSync, statSync } from "fs";
++import { networkInterfaces } from "os";
++import { inRange, parseIp, parseRange, type Ip, type IpRange } from "./ip";
++
++/**
++ * Enrollment by address: the settings, and the one decision about which
++ * addresses this server may call. Off unless ENROLLMENT_BY_ADDRESS is "true".
++ */
++
++export type PairingSettings = {
++  allow: IpRange[];
++  ports: number[];
++  /** What a KVM is told about this cloud. Never taken from a request. */
++  cloudApiUrl: string;
++  cloudAppUrl: string;
++  extraCaPem?: string;
++};
++
++// What a KVM takes: see the extra CA settings of the firmware
++const MAX_CA_FILE_BYTES = 128 * 1024;
++const MAX_CA_CERTIFICATES = 16;
++// Every port is one more connection for each address
++export const MAX_PORTS = 4;
++
++const publicUrl = (name: string, value = "") => {
++  let url: URL | undefined;
++  try {
++    url = new URL(value);
++  } catch {
++    // refused below
++  }
++  if (
++    url?.protocol !== "https:" ||
++    // In the text, as the URL parser does not report an empty one of these
++    /[?#]|^[^/]*\/\/[^/]*@/.test(value)
++  ) {
++    throw new Error(
++      `${name} must be the https:// address of this cloud, without credentials, query or fragment, when ENROLLMENT_BY_ADDRESS is on`,
++    );
++  }
++  return url.href.replace(/\/+$/, "");
++};
++
++/** The CA certificates of a PEM file, and nothing else that is in it. */
++const caCertificates = (file: string) => {
++  const refuse = (why: string) => new Error(`ENROLLMENT_CA_FILE ${why}`);
++  let pem: string;
++  try {
++    if (statSync(file).size > MAX_CA_FILE_BYTES) throw refuse("is larger than 128 KiB");
++    pem = readFileSync(file, "utf8");
++  } catch (e) {
++    if (e instanceof Error && !("code" in e)) throw e;
++    throw refuse("cannot be read");
++  }
++
++  // The file is sent to devices, so a private key in it must stop the start
++  const labels = [...pem.matchAll(/-----BEGIN ([^-]*)-----/g)].map(([, label]) => label);
++  if (labels.length === 0 || labels.some(label => label !== "CERTIFICATE")) {
++    throw refuse("must hold CA certificates in PEM, and no PEM block of another kind");
++  }
++  const blocks =
++    pem.match(/-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----/g) ?? [];
++  if (blocks.length !== labels.length || blocks.length > MAX_CA_CERTIFICATES) {
++    throw refuse(`must hold 1 to ${MAX_CA_CERTIFICATES} complete certificates`);
++  }
++  return blocks
++    .map(block => {
++      let certificate: X509Certificate;
++      try {
++        certificate = new X509Certificate(block);
++      } catch {
++        throw refuse("holds a certificate that cannot be read");
++      }
++      if (!certificate.ca) throw refuse("holds a certificate that is not a CA");
++      return certificate.toString();
++    })
++    .join("");
++};
++
++const list = (value: string | undefined) =>
++  (value ?? "")
++    .split(",")
++    .map(entry => entry.trim())
++    .filter(Boolean);
++
++/** Null when the feature is off. Throws for settings it cannot run with. */
++export const pairingSettings = (env = process.env): PairingSettings | null => {
++  if (env.ENROLLMENT_BY_ADDRESS !== "true") return null;
++
++  const allow = list(env.ENROLLMENT_ADDRESS_ALLOW).map(entry => {
++    const range = entry.includes("/") ? parseRange(entry) : null;
++    if (!range) {
++      throw new Error(
++        `ENROLLMENT_ADDRESS_ALLOW must be a list of CIDRs such as 192.0.2.0/24, with no bits set after the prefix, got "${entry}"`,
++      );
++    }
++    return range;
++  });
++  if (allow.length === 0) {
++    throw new Error(
++      "ENROLLMENT_BY_ADDRESS needs ENROLLMENT_ADDRESS_ALLOW, the list of CIDRs this server may call",
++    );
++  }
++
++  const ports = list(env.ENROLLMENT_ADDRESS_PORTS || "80,443").map(entry => {
++    const port = /^[1-9]\d{0,4}$/.test(entry) ? Number(entry) : NaN;
++    if (!(port <= 65535)) {
++      throw new Error(
++        `ENROLLMENT_ADDRESS_PORTS must be a list of ports from 1 to 65535, got "${entry}"`,
++      );
++    }
++    return port;
++  });
++  if (ports.length === 0) throw new Error("ENROLLMENT_ADDRESS_PORTS has no port in it");
++  if (new Set(ports).size > MAX_PORTS) {
++    throw new Error(`ENROLLMENT_ADDRESS_PORTS must have at most ${MAX_PORTS} ports`);
++  }
++
++  return {
++    allow,
++    ports: [...new Set(ports)],
++    cloudApiUrl: publicUrl("ENROLLMENT_PUBLIC_API_URL", env.ENROLLMENT_PUBLIC_API_URL),
++    cloudAppUrl: publicUrl("ENROLLMENT_PUBLIC_APP_URL", env.ENROLLMENT_PUBLIC_APP_URL),
++    ...(env.ENROLLMENT_CA_FILE && { extraCaPem: caCertificates(env.ENROLLMENT_CA_FILE) }),
++  };
++};
++
++// Read once, when the module loads, so a bad value stops the API at startup
++export const PAIRING = pairingSettings();
++
++/**
++ * Never called, whatever the allow list says: no KVM has these addresses, and
++ * a wide CIDR in the list must not open them.
++ */
++const NEVER = [
++  "0.0.0.0/8", // "this host"
++  "127.0.0.0/8", // loopback
++  "169.254.0.0/16", // link-local, with the metadata service of most clouds
++  "224.0.0.0/4", // multicast
++  "240.0.0.0/4", // reserved, and broadcast
++  "100.100.100.200", // metadata, Alibaba Cloud
++  "168.63.129.16", // host services, Azure
++  "192.0.0.192", // metadata, Oracle Cloud
++  "::/96", // unspecified, loopback and IPv4-compatible
++  "fe80::/10", // link-local
++  "ff00::/8", // multicast
++  "fd00:ec2::/32", // metadata, AWS
++  "fd20:ce::/32", // metadata, Google Cloud
++  // These carry an IPv4 address that the list would not see
++  "::ffff:0:0/96", // IPv4-mapped
++  "::ffff:0:0:0/96", // IPv4-translated
++  "64:ff9b::/96", // NAT64
++  "64:ff9b:1::/48", // NAT64, local use
++  "2001::/32", // Teredo
++  "2002::/16", // 6to4
++].map(text => {
++  const range = parseRange(text);
++  if (!range) throw new Error(`Not a range: ${text}`);
++  return range;
++});
++
++/**
++ * The addresses of this server: those of its interfaces, read each time as
++ * they change, and those of its public URLs when these are addresses. A load
++ * balancer or a container host in front of it cannot be seen from here.
++ */
++const ownAddresses = (settings: PairingSettings) => [
++  ...Object.values(networkInterfaces()).flatMap(entries =>
++    (entries ?? []).map(entry => entry.address),
++  ),
++  ...[settings.cloudApiUrl, settings.cloudAppUrl].map(url =>
++    new URL(url).hostname.replace(/^\[|\]$/g, ""),
++  ),
++];
++
++/** Whether this server may call the address. */
++export const isCallable = (ip: Ip, settings: PairingSettings) =>
++  settings.allow.some(range => inRange(ip, range)) &&
++  !NEVER.some(range => inRange(ip, range)) &&
++  !ownAddresses(settings).some(own => parseIp(own)?.text === ip.text);
+diff --git a/src/pairings.ts b/src/pairings.ts
+new file mode 100644
+index 0000000..7627a44
+--- /dev/null
++++ b/src/pairings.ts
+@@ -0,0 +1,410 @@
++import { randomBytes } from "crypto";
++import { setMaxListeners } from "events";
++import express from "express";
++import * as jose from "jose";
++import {
++  claimEnrollment,
++  claimingUser,
++  deviceName,
++  withdrawPairing,
++} from "./enrollments";
++import {
++  ConflictError,
++  HttpError,
++  InternalServerError,
++  NotFoundError,
++  UnprocessableEntityError,
++} from "./errors";
++import { parseIp, parseRange, toIp, type Ip } from "./ip";
++import {
++  completePairing,
++  findKvm,
++  startPairing,
++  type Kvm,
++  type Proof,
++  type Refusal,
++} from "./kvm-client";
++import { isCallable, PAIRING } from "./pairing-config";
++import { rateLimit } from "./rate-limit";
++
++/**
++ * Enrollment started from the cloud: a signed-in user names the address of a
++ * KVM and proves, with the code it shows or its local password, that they may
++ * adopt it. The KVM checks the proof and then asks this cloud to be enrolled,
++ * as a device does on its own (see enrollments.ts), and that enrollment is
++ * claimed for the user. These routes exist only with ENROLLMENT_BY_ADDRESS.
++ */
++
++const MAX_ADDRESSES = 256;
++// Two IPv6 addresses and a dash
++const MAX_ADDRESS_LENGTH = 79;
++const MAX_CODE_LENGTH = 16;
++const MAX_PASSWORD_LENGTH = 256;
++
++const MAX_CALLS = 8;
++// The ports of an address are tried together
++const MAX_CONNECTIONS = 16;
++const MAX_PAIRS_PER_USER = 4;
++
++const userOf = (req: express.Request) => jose.decodeJwt(req.session?.id_token).sub;
++
++type ErrorCode = Refusal | "not_allowed" | "unsupported" | "claim_failed" | "busy";
++
++const REFUSALS: Record<ErrorCode, [status: number, message: string]> = {
++  not_allowed: [403, "This address may not be called"],
++  wrong_proof: [403, "The code or the password is wrong"],
++  adopted: [409, "The device is already adopted"],
++  pending: [409, "The device already has a pending enrollment or pairing"],
++  unsupported: [409, "The device's firmware cannot be paired by address"],
++  invalid: [422, "The device did not accept the request"],
++  rate_limited: [429, "The device allows no more attempts for now"],
++  busy: [429, "Too many of your requests are still running"],
++  unreachable: [502, "The device cannot be reached"],
++  cloud_unreachable: [502, "The device cannot reach this cloud"],
++  cloud_tls: [502, "The device does not trust the certificate of this cloud"],
++  claim_failed: [502, "The device answered, but its enrollment could not be claimed"],
++  timeout: [504, "The device did not answer in time, try again"],
++};
++
++/** Answers in the shape of the API's errors, with a code for the UI. */
++const refuse = (res: express.Response, error: ErrorCode) => {
++  const [status, message] = REFUSALS[error];
++  return res.status(status).json({
++    name: "PairingError",
++    message,
++    error,
++    ...(error === "timeout" && { retryable: true }),
++  });
++};
++
++/**
++ * For what goes wrong on these routes outside their own checks. The message of
++ * the body parser quotes the body, which may hold a password, so none but the
++ * fixed messages of the API's own errors goes on to the answer.
++ */
++export const hideErrors: express.ErrorRequestHandler = (err, req, res, next) => {
++  if (err instanceof HttpError) return next(err);
++  // The errors of the body parsers have a type, such as "entity.parse.failed"
++  if (typeof err?.type === "string") {
++    return next(new UnprocessableEntityError("Malformed body"));
++  }
++  console.error(err);
++  return next(new InternalServerError("Internal error"));
++};
++
++/** The one address in a body. */
++const bodyAddress = (req: express.Request) => {
++  const address = (req.body as Record<string, unknown> | undefined)?.address;
++  const ip = typeof address === "string" ? parseIp(address) : null;
++  if (!ip) throw new UnprocessableEntityError("Invalid address in body");
++  return ip;
++};
++
++/** The addresses in a body, counted before any of a range is written out. */
++const bodyAddresses = (req: express.Request): Ip[] => {
++  const invalid = () => new UnprocessableEntityError("Invalid addresses in body");
++  const input = (req.body as Record<string, unknown> | undefined)?.addresses;
++  if (!Array.isArray(input) || input.length === 0) throw invalid();
++
++  const tooMany = () =>
++    new UnprocessableEntityError(`At most ${MAX_ADDRESSES} addresses at a time`);
++  if (input.length > MAX_ADDRESSES) throw tooMany();
++  const ranges = input.map((entry: unknown) => {
++    const range =
++      typeof entry === "string" && entry.length <= MAX_ADDRESS_LENGTH
++        ? parseRange(entry)
++        : null;
++    if (!range) throw invalid();
++    return range;
++  });
++  const count = ranges.reduce((sum, { first, last }) => sum + last - first + 1n, 0n);
++  if (count > BigInt(MAX_ADDRESSES)) throw tooMany();
++
++  const ips = new Map<string, Ip>();
++  for (const { family, first, last } of ranges) {
++    for (let value = first; value <= last; value++) {
++      const ip = toIp(family, value);
++      ips.set(ip.text, ip);
++    }
++  }
++  return [...ips.values()];
++};
++
++// By address and not by request, as one request may name 256
++export const probeLimit = rateLimit({
++  windowMs: 60_000,
++  max: 1024,
++  key: req => userOf(req) ?? "unknown",
++  cost: req => bodyAddresses(req).length,
++});
++
++// Room for a whole range of KVMs that share a password, one call for each
++const pairPerUser = rateLimit({
++  windowMs: 60_000,
++  max: 300,
++  key: req => userOf(req) ?? "unknown",
++});
++// Against guessing: next to the limits of the KVM itself
++const pairPerAddress = rateLimit({
++  windowMs: 60_000,
++  max: 10,
++  key: req => `${bodyAddress(req).text} ${userOf(req)}`,
++});
++export const pairLimit: express.RequestHandler = (req, res, next) =>
++  pairPerUser(req, res, () => pairPerAddress(req, res, next));
++
++/**
++ * Runs at most `max` at a time. The users that wait take turns, one job each,
++ * so a user with many jobs does not hold up another with one. A job whose
++ * signal aborts before its turn leaves the line and is not run.
++ */
++export const fairSlots = (max: number) => {
++  let running = 0;
++  // In the order of their turns: who had one goes to the end
++  const lines = new Map<string, (() => void)[]>();
++  const fill = () => {
++    while (running < max) {
++      const [first] = lines;
++      if (!first) return;
++      const [user, [start, ...rest]] = first;
++      lines.delete(user);
++      if (rest.length > 0) lines.set(user, rest);
++      running++;
++      start();
++    }
++  };
++
++  return async <T>(
++    user: string,
++    signal: AbortSignal,
++    work: () => Promise<T>,
++  ): Promise<T | undefined> => {
++    if (signal.aborted) return undefined;
++    const started = await new Promise<boolean>(resolve => {
++      const start = () => {
++        signal.removeEventListener("abort", leave);
++        resolve(true);
++      };
++      const leave = () => {
++        const rest = (lines.get(user) ?? []).filter(job => job !== start);
++        if (rest.length > 0) lines.set(user, rest);
++        else lines.delete(user);
++        resolve(false);
++      };
++      signal.addEventListener("abort", leave, { once: true });
++      lines.set(user, [...(lines.get(user) ?? []), start]);
++      fill();
++    });
++    if (!started) return undefined;
++    try {
++      return await work();
++    } finally {
++      running--;
++      fill();
++    }
++  };
++};
++
++// For the whole process, whoever asks. Pairing has its own, so that nobody's
++// probe of a large range keeps others from pairing.
++// Each opens at most MAX_CONNECTIONS, so both together twice that: with more
++// than two ports, fewer addresses are called at a time.
++const addressesAtOnce = Math.min(
++  MAX_CALLS,
++  Math.floor(MAX_CONNECTIONS / (PAIRING?.ports.length ?? 1)),
++);
++const probeSlot = fairSlots(addressesAtOnce);
++const pairSlot = fairSlots(addressesAtOnce);
++
++/**
++ * What each user has running. The rate limits count a call when it starts; a
++ * call can last 20 seconds, so what still runs is limited as well, or one user
++ * could hold every slot.
++ */
++const running = new Map<string, number>();
++const whileCounted = async <T>(key: string, max: number, work: () => Promise<T>) => {
++  const count = running.get(key) ?? 0;
++  if (count >= max) return "busy" as const;
++  running.set(key, count + 1);
++  try {
++    return await work();
++  } finally {
++    const left = running.get(key)! - 1;
++    if (left > 0) running.set(key, left);
++    else running.delete(key);
++  }
++};
++
++/** Aborts when the client goes away, which ends what was started for it. */
++const clientGone = (res: express.Response) => {
++  const gone = new AbortController();
++  // A probe has a listener for each address
++  setMaxListeners(0, gone.signal);
++  if (res.closed) gone.abort();
++  else res.once("close", () => gone.abort());
++  return gone.signal;
++};
++
++const probeAnswer = (address: string, kvm: Kvm | undefined, allowed: boolean) => {
++  const pairing = kvm?.pairing;
++  const reason = !allowed
++    ? "not_allowed"
++    : !kvm
++      ? "unreachable"
++      : !pairing
++        ? "unsupported"
++        : pairing.adopted
++          ? "adopted"
++          : pairing.pending
++            ? "pending"
++            : undefined;
++  return {
++    address,
++    reachable: !!kvm,
++    supported: !!pairing,
++    // Null for what is not known
++    authMode: pairing?.authMode ?? null,
++    adopted: pairing?.adopted ?? null,
++    pending: pairing?.pending ?? null,
++    isSetup: kvm?.isSetup ?? null,
++    ...(reason && { reason }),
++  };
++};
++
++export const Probe = async (req: express.Request, res: express.Response) => {
++  const ips = bodyAddresses(req);
++  const sub = userOf(req);
++  const gone = clientGone(res);
++
++  const probed = await whileCounted(`probe ${sub}`, 1, async () => {
++    console.log("Probing", ips.length, "addresses for user", sub);
++    return Promise.all(
++      ips.map(async ip => {
++        if (!isCallable(ip, PAIRING!)) return probeAnswer(ip.text, undefined, false);
++        // Nobody waits for the rest once the connection is gone
++        const kvm = await probeSlot(`${sub}`, gone, () => findKvm(ip.text, gone));
++        return probeAnswer(ip.text, kvm, true);
++      }),
++    );
++  });
++  return probed === "busy" ? refuse(res, "busy") : res.json(probed);
++};
++
++/**
++ * Runs `work` with the KVM at the address of the request, or refuses. What
++ * `work` returns is why it did not succeed; it answers a success itself.
++ */
++const withKvm = async (
++  req: express.Request,
++  res: express.Response,
++  work: (
++    kvm: Kvm,
++    pairing: NonNullable<Kvm["pairing"]>,
++    gone: AbortSignal,
++  ) => Promise<ErrorCode | void>,
++) => {
++  const gone = clientGone(res);
++  const ip = bodyAddress(req);
++  if (!isCallable(ip, PAIRING!)) return refuse(res, "not_allowed");
++
++  const refused = await whileCounted(`pair ${userOf(req)}`, MAX_PAIRS_PER_USER, () =>
++    pairSlot(`${userOf(req)}`, gone, async () => {
++      const kvm = await findKvm(ip.text, gone);
++      if (!kvm) return "unreachable";
++      return kvm.pairing ? work(kvm, kvm.pairing, gone) : "unsupported";
++    }),
++  );
++  if (!refused || gone.aborted) return;
++  console.log("Pairing", ip.text, "for user", userOf(req), "refused:", refused);
++  refuse(res, refused);
++};
++
++export const Start = (req: express.Request, res: express.Response) =>
++  withKvm(req, res, async (kvm, pairing, gone) => {
++    if (pairing.adopted) return "adopted";
++    if (pairing.pending) return "pending";
++    if (pairing.authMode === "password") {
++      res.json({ mode: "password" });
++      return;
++    }
++
++    const started = await startPairing(kvm, gone);
++    // The KVM may be showing a code by now, so this is not one to repeat
++    if (started === "timeout") return "unreachable";
++    if (typeof started === "string") return started;
++    const { pairingId, expiresAt } = started;
++    res.status(201).json({ pairingId, mode: "code", expiresAt });
++  });
++
++const isText = (value: unknown, max: number): value is string =>
++  typeof value === "string" && value.length > 0 && value.length <= max;
++
++/** The proof in a body. No error says what was in it. */
++const bodyProof = (body: Record<string, unknown>): Proof => {
++  const { pairingId, code, password, setLocalPassword } = body;
++  if (password !== undefined) {
++    if (
++      !isText(password, MAX_PASSWORD_LENGTH) ||
++      [pairingId, code, setLocalPassword].some(other => other !== undefined)
++    ) {
++      throw new UnprocessableEntityError("Invalid password in body");
++    }
++    return { password };
++  }
++
++  if (typeof pairingId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(pairingId)) {
++    throw new UnprocessableEntityError("Invalid pairingId in body");
++  }
++  if (!isText(code, MAX_CODE_LENGTH)) {
++    throw new UnprocessableEntityError("Invalid code in body");
++  }
++  if (setLocalPassword === undefined) return { pairingId, code };
++  if (!isText(setLocalPassword, MAX_PASSWORD_LENGTH)) {
++    throw new UnprocessableEntityError("Invalid setLocalPassword in body");
++  }
++  return { pairingId, code, setLocalPassword };
++};
++
++export const Complete = async (req: express.Request, res: express.Response) => {
++  // All that can be refused here is, before the KVM is asked to do anything
++  const body = (req.body ?? {}) as Record<string, unknown>;
++  const proof = bodyProof(body);
++  const name = deviceName(body.name);
++  const { googleId: sub } = await claimingUser(userOf(req));
++
++  return withKvm(req, res, async (kvm, pairing, gone) => {
++    if (pairing.adopted) return "adopted";
++    // A password goes only to a KVM that asks for one, and a new one only to a
++    // KVM that has none yet
++    if ("password" in proof !== (pairing.authMode === "password")) return "wrong_proof";
++    if ("setLocalPassword" in proof && pairing.authMode !== "") return "invalid";
++
++    // While the KVM is asked, its own request for an enrollment arrives here:
++    // nothing is locked and no transaction is open until it has answered
++    const nonce = randomBytes(32).toString("hex");
++    let claimed: Awaited<ReturnType<typeof claimEnrollment>> | undefined;
++    try {
++      const enrolled = await completePairing(kvm, proof, nonce, gone);
++      if (typeof enrolled === "string") return enrolled;
++
++      // The KVM could name the code of any device. Only the enrollment that was
++      // asked for with this call's nonce is claimed, and only for a client that
++      // is still there to learn of it.
++      const { deviceId, userCode } = enrolled;
++      const pairingCall = { nonce, deviceId, signal: gone };
++      claimed = await claimEnrollment(sub, userCode, name, pairingCall);
++      res.json(claimed);
++    } catch (e) {
++      if (e instanceof NotFoundError) return "claim_failed";
++      if (e instanceof ConflictError) return "adopted";
++      throw e;
++    } finally {
++      // So the KVM learns with its next poll that it can be paired again
++      if (!claimed) {
++        await withdrawPairing(nonce).catch(e =>
++          console.error("Could not withdraw an enrollment by address:", e),
++        );
++      }
++    }
++  });
++};
+diff --git a/src/rate-limit.ts b/src/rate-limit.ts
+index 13993c4..603a76b 100644
+--- a/src/rate-limit.ts
++++ b/src/rate-limit.ts
+@@ -20,12 +20,13 @@ const MAX_KEYS = 10_000;
+ /**
+  * A fixed-window limit of `max` requests per `windowMs` for each key. Counts
+  * live in this process's memory, so with several instances each one enforces
+- * the limit on its own.
++ * the limit on its own. A request counts as one, or as `cost` says.
+  */
+ export const rateLimit = (options: {
+   windowMs: number;
+   max: number;
+   key: (req: Request) => string;
++  cost?: (req: Request) => number;
+ }) => {
+   const windows = new Map<string, { count: number; resetAt: number }>();
+   let lastSweep = 0;
+@@ -34,6 +35,7 @@ export const rateLimit = (options: {
+     const now = Date.now();
+ 
+     const key = options.key(req);
++    const cost = options.cost?.(req) ?? 1;
+     let window = windows.get(key);
+     if (!window || window.resetAt <= now) {
+       if (!window && windows.size >= MAX_KEYS) {
+@@ -52,7 +54,8 @@ export const rateLimit = (options: {
+       windows.set(key, window);
+     }
+ 
+-    if (++window.count > options.max) {
++    window.count += cost;
++    if (window.count > options.max) {
+       res.set?.("Retry-After", String(Math.ceil((window.resetAt - now) / 1000)));
+       throw new TooManyRequestsError("Too many requests");
+     }
+diff --git a/test/fake-kvm.ts b/test/fake-kvm.ts
+new file mode 100644
+index 0000000..85c6413
+--- /dev/null
++++ b/test/fake-kvm.ts
+@@ -0,0 +1,143 @@
++import { execFileSync } from "node:child_process";
++import { createHash, randomBytes } from "node:crypto";
++import { once } from "node:events";
++import { mkdtempSync, readFileSync, rmSync } from "node:fs";
++import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
++import { createServer as createTlsServer } from "node:https";
++import type { AddressInfo } from "node:net";
++import { tmpdir } from "node:os";
++import path from "node:path";
++
++/** A new self-signed certificate and its key, in PEM. */
++export function certificate(ca: boolean) {
++  const dir = mkdtempSync(path.join(tmpdir(), "cloud-api-cert-"));
++  try {
++    const [key, cert] = [path.join(dir, "key.pem"), path.join(dir, "cert.pem")];
++    execFileSync(
++      "openssl",
++      [
++        ...["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"],
++        ...["-nodes", "-days", "1", "-subj", "/CN=test", "-keyout", key, "-out", cert],
++        ...["-addext", `basicConstraints=critical,CA:${ca ? "TRUE" : "FALSE"}`],
++      ],
++      { stdio: "ignore" },
++    );
++    return { key: readFileSync(key, "utf8"), cert: readFileSync(cert, "utf8") };
++  } finally {
++    rmSync(dir, { recursive: true });
++  }
++}
++
++type Handler = (req: IncomingMessage, res: ServerResponse, body: string) => void;
++
++/**
++ * A KVM that plays its side of enrollment by address: it checks the proof, asks
++ * the cloud to be enrolled and answers with the code it got. `on` replaces what
++ * it does for a path, for a KVM that does not keep to the contract.
++ */
++export class FakeKvm {
++  authMode: "" | "noPassword" | "password" = "noPassword";
++  adopted = false;
++  pending = false;
++  code = "BCDF-GHJK";
++  password = "correct horse";
++  /** How long it takes to answer complete, after the cloud took its request. */
++  slowMs = 0;
++  on: Record<string, Handler> = {};
++  requests: { method: string; url: string; body: any }[] = [];
++  /** Requests whose connection the caller closed before the answer. */
++  hungUp = 0;
++  secret = randomBytes(16).toString("hex");
++  private server;
++
++  constructor(
++    readonly deviceId: string,
++    private cloud: () => string,
++    tls?: { key: string; cert: string },
++  ) {
++    const listener = (req: IncomingMessage, res: ServerResponse) => {
++      let body = "";
++      req.on("data", chunk => (body += chunk));
++      req.on("end", () => {
++        this.requests.push({
++          method: req.method!,
++          url: req.url!,
++          body: body ? JSON.parse(body) : undefined,
++        });
++        res.on("close", () => {
++          if (!res.writableFinished) this.hungUp++;
++        });
++        const handler = this.on[req.url!] ?? this.contract;
++        handler.call(this, req, res, body);
++      });
++    };
++    this.server = tls ? createTlsServer(tls, listener) : createServer(listener);
++  }
++
++  async listen() {
++    this.server.listen(0, "127.0.0.1");
++    await once(this.server, "listening");
++    return (this.server.address() as AddressInfo).port;
++  }
++
++  close() {
++    this.server.closeAllConnections();
++    this.server.close();
++  }
++
++  asked(url: string) {
++    return this.requests.filter(request => request.url === url);
++  }
++
++  /**
++   * Asks the cloud to enrol the device, as the firmware does: with the nonce of
++   * the complete call that led to it, or without one when it asks on its own.
++   */
++  async enroll(pairingNonce?: string, secret = this.secret) {
++    const response = await fetch(`${this.cloud()}/devices/enrollments`, {
++      method: "POST",
++      headers: { "content-type": "application/json", "x-real-ip": this.deviceId },
++      body: JSON.stringify({
++        deviceId: this.deviceId,
++        secretHash: createHash("sha256").update(secret).digest("hex"),
++        pairingNonce,
++      }),
++    });
++    return (await response.json()) as { userCode: string; expiresAt: string };
++  }
++
++  private contract: Handler = async (req, res, body) => {
++    const answer = (status: number, json: object) => {
++      res.writeHead(status, { "content-type": "application/json" });
++      res.end(JSON.stringify(json));
++    };
++    switch (`${req.method} ${req.url}`) {
++      case "GET /device/status":
++        return answer(200, { isSetup: this.authMode !== "", sku: "jetkvm-v2" });
++      case "GET /cloud/pairing": {
++        const { authMode, adopted, pending } = this;
++        return answer(200, { supported: true, authMode, adopted, pending });
++      }
++      case "POST /cloud/pairing/start":
++        if (this.pending) return answer(409, { error: "pending" });
++        this.pending = true;
++        return answer(201, {
++          pairingId: "pairing-1",
++          expiresAt: new Date(Date.now() + 600_000).toISOString(),
++        });
++      case "POST /cloud/pairing/complete": {
++        const proof = JSON.parse(body);
++        const proven =
++          this.authMode === "password"
++            ? proof.password === this.password
++            : proof.pairingId === "pairing-1" && proof.code === this.code;
++        if (!proven) return answer(403, { error: "wrong proof" });
++        const { userCode, expiresAt } = await this.enroll(proof.pairingNonce);
++        if (this.slowMs) await new Promise(done => setTimeout(done, this.slowMs));
++        return answer(200, { deviceId: this.deviceId, userCode, expiresAt });
++      }
++      default:
++        return answer(404, { error: "not found" });
++    }
++  };
++}
+diff --git a/test/kvm-network.cjs b/test/kvm-network.cjs
+new file mode 100644
+index 0000000..a858158
+--- /dev/null
++++ b/test/kvm-network.cjs
+@@ -0,0 +1,33 @@
++// The network of the enrollment-by-address tests. The API never calls loopback
++// or an address of its own machine, so a fake KVM cannot be reached at the
++// address it really has, and there is no switch in the API to allow it. Here,
++// below the API's own code, the documentation addresses lead to local ports:
++// "192.0.2.10:80" to the port given for it, and any other one nowhere.
++//
++// Unit tests set `routes` and read `calls`. The e2e run loads this file into
++// the API with `node -r`, with the routes in KVM_NETWORK.
++const net = require("node:net");
++
++const routes = new Map(Object.entries(JSON.parse(process.env.KVM_NETWORK ?? "{}")));
++/** Every connection asked for that is not to this machine, as "address:port". */
++const calls = [];
++const DOCUMENTATION = /^(192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|2001:db8:)/;
++
++const connect = net.Socket.prototype.connect;
++net.Socket.prototype.connect = function (...args) {
++  const options = Array.isArray(args[0]) ? args[0][0] : args[0];
++  const host = options?.host;
++  if (host && !["localhost", "127.0.0.1"].includes(host)) {
++    const target = `${host}:${options.port}`;
++    calls.push(target);
++    if (DOCUMENTATION.test(host)) {
++      options.host = "127.0.0.1";
++      options.family = 4;
++      // Nothing listens on port 1
++      options.port = routes.get(target) ?? 1;
++    }
++  }
++  return connect.apply(this, args);
++};
++
++module.exports = { routes, calls };
+diff --git a/test/pairing-config.test.ts b/test/pairing-config.test.ts
+new file mode 100644
+index 0000000..e7ebef8
+--- /dev/null
++++ b/test/pairing-config.test.ts
+@@ -0,0 +1,256 @@
++import { mkdtempSync, rmSync, writeFileSync } from "fs";
++import { networkInterfaces, tmpdir } from "os";
++import path from "path";
++import { afterAll, beforeAll, describe, expect, it } from "vitest";
++
++import { parseIp, parseRange } from "../src/ip";
++import { isCallable, PAIRING, pairingSettings } from "../src/pairing-config";
++import { certificate } from "./fake-kvm";
++
++const ENV = {
++  ENROLLMENT_BY_ADDRESS: "true",
++  ENROLLMENT_ADDRESS_ALLOW: "192.0.2.0/24",
++  ENROLLMENT_PUBLIC_API_URL: "https://api.example.test",
++  ENROLLMENT_PUBLIC_APP_URL: "https://app.example.test",
++} as unknown as NodeJS.ProcessEnv;
++const settings = (env: Record<string, string | undefined> = {}) =>
++  pairingSettings({ ...ENV, ...env });
++
++describe("parseIp", () => {
++  it.each([
++    "192.0.2.1",
++    "0.0.0.0",
++    "255.255.255.255",
++    "2001:db8::1",
++    "::",
++    "::1",
++    "fe80::1",
++  ])("reads %s", text => expect(parseIp(text)?.text).toBe(text));
++
++  it.each([
++    ["a name", "kvm.example.test"],
++    ["localhost", "localhost"],
++    ["nothing", ""],
++    ["IPv4 as one decimal", "3221225985"],
++    ["IPv4 in hex", "0xc0000201"],
++    ["an IPv4 part in hex", "192.0.0x2.1"],
++    ["IPv4 in octal", "0300.0.02.01"],
++    ["leading zeros", "192.000.002.001"],
++    ["shortened IPv4", "192.0.513"],
++    ["shortened loopback", "127.1"],
++    ["a part over 255", "192.0.2.256"],
++    ["a trailing dot", "192.0.2.1."],
++    ["a port", "192.0.2.1:80"],
++    ["a path", "192.0.2.1/x"],
++    ["credentials", "a@192.0.2.1"],
++    ["a space", " 192.0.2.1"],
++    ["a newline", "192.0.2.1\n"],
++    ["other digits", "１92.0.2.1"],
++    ["IPv4-mapped, dotted", "::ffff:192.0.2.1"],
++    ["a zone ID", "fe80::1%eth0"],
++    ["brackets", "[2001:db8::1]"],
++    ["IPv6 in capitals", "2001:DB8::1"],
++    ["IPv6 with leading zeros", "2001:0db8::1"],
++    ["IPv6 not shortened", "2001:db8:0:0:0:0:0:1"],
++    ["two gaps", "2001::db8::1"],
++    ["a lone colon", ":"],
++  ])("refuses %s", (_, text) => expect(parseIp(text)).toBeNull());
++});
++
++describe("parseRange", () => {
++  it.each([
++    ["192.0.2.7", 1n],
++    ["192.0.2.7-192.0.2.9", 3n],
++    ["192.0.2.0/24", 256n],
++    ["0.0.0.0/0", 1n << 32n],
++    ["2001:db8::/64", 1n << 64n],
++  ])("reads %s", (text, size) => {
++    const range = parseRange(text)!;
++    expect(range.last - range.first + 1n).toBe(size);
++  });
++
++  it.each([
++    "192.0.2.9-192.0.2.7",
++    "192.0.2.1-2001:db8::1",
++    "192.0.2.1-9",
++    "192.0.2.1-192.0.2.2-192.0.2.3",
++    "192.0.2.1/24",
++    "192.0.2.0/33",
++    "192.0.2.0/024",
++    "192.0.2.0/",
++    "2001:db8::/129",
++    "192.0.2.0/24-192.0.3.0/24",
++    "-",
++  ])("refuses %s", text => expect(parseRange(text)).toBeNull());
++});
++
++describe("pairingSettings", () => {
++  const dir = mkdtempSync(path.join(tmpdir(), "cloud-api-ca-"));
++  const file = (content: string) => {
++    const name = path.join(dir, "ca.pem");
++    writeFileSync(name, content);
++    return name;
++  };
++  let ca: { key: string; cert: string };
++  let leaf: { key: string; cert: string };
++  beforeAll(() => {
++    ca = certificate(true);
++    leaf = certificate(false);
++  });
++  afterAll(() => rmSync(dir, { recursive: true }));
++
++  it("is off unless the switch is true, whatever else is set", () => {
++    expect(PAIRING).toBeNull();
++    for (const value of [undefined, "", "false", "1", "yes"]) {
++      expect(
++        settings({ ENROLLMENT_BY_ADDRESS: value, ENROLLMENT_ADDRESS_ALLOW: "x" }),
++      ).toBeNull();
++    }
++  });
++
++  it("has the web ports of a KVM by default, and no CA", () => {
++    expect(settings()).toEqual({
++      allow: [parseRange("192.0.2.0/24")],
++      ports: [80, 443],
++      cloudApiUrl: "https://api.example.test",
++      cloudAppUrl: "https://app.example.test",
++    });
++  });
++
++  it.each([
++    [
++      "no allow list",
++      { ENROLLMENT_ADDRESS_ALLOW: undefined },
++      "needs ENROLLMENT_ADDRESS_ALLOW",
++    ],
++    [
++      "an empty allow list",
++      { ENROLLMENT_ADDRESS_ALLOW: " , " },
++      "needs ENROLLMENT_ADDRESS_ALLOW",
++    ],
++    ["a name in the list", { ENROLLMENT_ADDRESS_ALLOW: "192.0.2.0/24,kvm" }, 'got "kvm"'],
++    [
++      "host bits in the list",
++      { ENROLLMENT_ADDRESS_ALLOW: "192.0.2.1/24" },
++      'got "192.0.2.1/24"',
++    ],
++    [
++      "an address in the list",
++      { ENROLLMENT_ADDRESS_ALLOW: "192.0.2.1" },
++      'got "192.0.2.1"',
++    ],
++    [
++      "a range in the list",
++      { ENROLLMENT_ADDRESS_ALLOW: "192.0.2.1-192.0.2.9" },
++      'got "192.0.2.1-192.0.2.9"',
++    ],
++    ...["?", "#", "/?", "/#", "?a=b", "#a"].map(
++      end =>
++        [
++          `a URL that ends in ${end}`,
++          { ENROLLMENT_PUBLIC_API_URL: `https://a.test${end}` },
++          "ENROLLMENT_PUBLIC_API_URL",
++        ] as const,
++    ),
++    [
++      "empty credentials in a URL",
++      { ENROLLMENT_PUBLIC_APP_URL: "https://@a.test" },
++      "ENROLLMENT_PUBLIC_APP_URL",
++    ],
++    ["port 0", { ENROLLMENT_ADDRESS_PORTS: "0" }, "ENROLLMENT_ADDRESS_PORTS"],
++    ["port 65536", { ENROLLMENT_ADDRESS_PORTS: "80,65536" }, "ENROLLMENT_ADDRESS_PORTS"],
++    ["five ports", { ENROLLMENT_ADDRESS_PORTS: "80,443,81,82,83" }, "at most 4 ports"],
++    ["no port", { ENROLLMENT_ADDRESS_PORTS: "," }, "ENROLLMENT_ADDRESS_PORTS"],
++    ["no API URL", { ENROLLMENT_PUBLIC_API_URL: undefined }, "ENROLLMENT_PUBLIC_API_URL"],
++    [
++      "an http API URL",
++      { ENROLLMENT_PUBLIC_API_URL: "http://a.test" },
++      "ENROLLMENT_PUBLIC_API_URL",
++    ],
++    [
++      "credentials in a URL",
++      { ENROLLMENT_PUBLIC_APP_URL: "https://a:b@a.test" },
++      "ENROLLMENT_PUBLIC_APP_URL",
++    ],
++    [
++      "a CA file that is not there",
++      { ENROLLMENT_CA_FILE: "/nonexistent" },
++      "cannot be read",
++    ],
++  ])("does not start with %s", (_, env, message) => {
++    expect(() => settings(env)).toThrow(message);
++  });
++
++  it("sends the CA certificates of the file, without the text around them", () => {
++    const read = settings({ ENROLLMENT_CA_FILE: file(`a note\n${ca.cert}${ca.cert}`) });
++    expect(read!.extraCaPem).toBe(ca.cert + ca.cert);
++  });
++
++  it("does not start with a CA file that holds anything but CA certificates", () => {
++    const start = (content: string) => () =>
++      settings({ ENROLLMENT_CA_FILE: file(content) });
++    // Above all not with the key, which would go to every device
++    expect(start(ca.cert + ca.key)).toThrow("no PEM block of another kind");
++    expect(start(leaf.cert)).toThrow("not a CA");
++    expect(start("")).toThrow("no PEM block of another kind");
++    expect(start(ca.cert.slice(0, 100))).toThrow("complete certificates");
++    expect(
++      start("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"),
++    ).toThrow("cannot be read");
++    expect(start(ca.cert.repeat(17))).toThrow("1 to 16");
++    expect(start(ca.cert + " ".repeat(128 * 1024))).toThrow("128 KiB");
++  });
++});
++
++describe("isCallable", () => {
++  const callable = (address: string, allow: string, env = {}) =>
++    isCallable(parseIp(address)!, settings({ ENROLLMENT_ADDRESS_ALLOW: allow, ...env })!);
++
++  it("is what the allow list has, to the last address", () => {
++    expect(callable("192.0.2.0", "192.0.2.0/25")).toBe(true);
++    expect(callable("192.0.2.127", "192.0.2.0/25")).toBe(true);
++    expect(callable("192.0.2.128", "192.0.2.0/25")).toBe(false);
++    expect(callable("192.0.1.255", "192.0.2.0/25")).toBe(false);
++    expect(callable("2001:db8::1", "192.0.2.0/24,2001:db8::/64")).toBe(true);
++    expect(callable("2001:db8:0:1::1", "192.0.2.0/24,2001:db8::/64")).toBe(false);
++    // The same number in the other family
++    expect(callable("::c000:201", "192.0.2.0/24")).toBe(false);
++  });
++
++  it.each([
++    "0.0.0.0",
++    "127.0.0.1",
++    "127.255.255.254",
++    "169.254.0.1",
++    "169.254.169.254",
++    "100.100.100.200",
++    "168.63.129.16",
++    "192.0.0.192",
++    "224.0.0.1",
++    "255.255.255.255",
++    "::",
++    "::1",
++    "::7f00:1",
++    "::ffff:7f00:1",
++    "::ffff:c000:201",
++    "64:ff9b::7f00:1",
++    "2002:7f00:1::",
++    "fe80::1",
++    "ff02::1",
++    "fd00:ec2::254",
++    "fd20:ce::254",
++  ])("never has %s, even with everything in the list", address => {
++    expect(callable(address, "0.0.0.0/0,::/0")).toBe(false);
++    expect(callable("192.0.2.1", "0.0.0.0/0,::/0")).toBe(true);
++  });
++
++  it("never has an address of this machine, or the one of the cloud's own URL", () => {
++    const own = Object.values(networkInterfaces()).flatMap(entries => entries!);
++    for (const { address } of own)
++      expect(callable(address, "0.0.0.0/0,::/0")).toBe(false);
++
++    const env = { ENROLLMENT_PUBLIC_API_URL: "https://192.0.2.5" };
++    expect(callable("192.0.2.5", "192.0.2.0/24", env)).toBe(false);
++    expect(callable("192.0.2.6", "192.0.2.0/24", env)).toBe(true);
++  });
++});
+diff --git a/test/pairings-off.test.ts b/test/pairings-off.test.ts
+new file mode 100644
+index 0000000..7160f94
+--- /dev/null
++++ b/test/pairings-off.test.ts
+@@ -0,0 +1,80 @@
++import { once } from "events";
++import type { Server } from "http";
++import { createRequire } from "module";
++import type { AddressInfo } from "net";
++import express from "express";
++import { afterAll, beforeAll, expect, it, vi } from "vitest";
++
++import { stubGoogleLogin, unsignedJwt } from "./setup";
++
++vi.mock("../src/webrtc-signaling", () => ({
++  activeConnections: new Map(),
++  initializeWebRTCSignaling: () => {},
++}));
++vi.mock("../src/release-sync", async importOriginal => ({
++  ...(await importOriginal<typeof import("../src/release-sync")>()),
++  scheduleReleaseSync: () => {},
++}));
++vi.mock("../src/auth", async importOriginal => ({
++  ...(await importOriginal<typeof import("../src/auth")>()),
++  authenticated: (req: express.Request, _res: express.Response, next: () => void) => {
++    req.session = { id_token: unsignedJwt({ sub: "pairings-off-test" }) };
++    next();
++  },
++}));
++
++const { calls } = createRequire(import.meta.url)("./kvm-network.cjs") as {
++  calls: string[];
++};
++let server: Server;
++let apiUrl: string;
++
++beforeAll(async () => {
++  vi.stubEnv("PORT", "0");
++  vi.stubEnv("COOKIE_SECRET", "pairings-off-test-cookie-secret");
++  vi.stubEnv("API_HOSTNAME", "https://api.example.test");
++  vi.stubEnv("APP_HOSTNAME", "https://app.example.test");
++  // Everything but the switch
++  vi.stubEnv("ENROLLMENT_ADDRESS_ALLOW", "192.0.2.0/24");
++  vi.stubEnv("ENROLLMENT_PUBLIC_API_URL", "https://api.example.test");
++  vi.stubEnv("ENROLLMENT_PUBLIC_APP_URL", "https://app.example.test");
++  stubGoogleLogin("pairings-off-test-client", "pairings-off-test-secret");
++  const listen = vi.spyOn(express.application, "listen");
++  await import("../src/index");
++  server = listen.mock.results[0].value as Server;
++  if (!server.listening) await once(server, "listening");
++  apiUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++});
++
++afterAll(async () => {
++  server.closeAllConnections();
++  await new Promise(resolve => server.close(resolve));
++  vi.unstubAllEnvs();
++  vi.restoreAllMocks();
++});
++
++it("has no route, says nothing in the settings and makes no call", async () => {
++  for (const [route, body] of [
++    ["/probe", { addresses: ["192.0.2.1"] }],
++    ["", { address: "192.0.2.1" }],
++    ["/complete", { address: "192.0.2.1", password: "x" }],
++  ] as const) {
++    const response = await fetch(`${apiUrl}/devices/pairings${route}`, {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify(body),
++    });
++    expect(response.status).toBe(404);
++  }
++  const settings = await fetch(`${apiUrl}/devices/enrollments/settings`);
++  expect(await settings.text()).toBe('{"pendingList":false}');
++
++  const { startPairing } = await import("../src/kvm-client");
++  await expect(
++    startPairing(
++      { address: "192.0.2.1", port: 80, isSetup: true },
++      new AbortController().signal,
++    ),
++  ).rejects.toThrow("not allowed");
++  expect(calls).toEqual([]);
++});
+diff --git a/test/pairings-ports.test.ts b/test/pairings-ports.test.ts
+new file mode 100644
+index 0000000..6b4c873
+--- /dev/null
++++ b/test/pairings-ports.test.ts
+@@ -0,0 +1,83 @@
++import { EventEmitter, once } from "events";
++import { createRequire } from "module";
++import { createServer, type AddressInfo, type Server, type Socket } from "net";
++import type { Request, Response } from "express";
++import { afterAll, beforeAll, expect, it, vi } from "vitest";
++
++import { testPrisma, unsignedJwt } from "./setup";
++
++const { routes } = createRequire(import.meta.url)("./kvm-network.cjs") as {
++  routes: Map<string, number>;
++};
++const PORTS = [80, 443, 8080, 8443];
++
++// Takes connections on every address and port, and never says anything
++let server: Server;
++const open = new Set<Socket>();
++let most = 0;
++
++beforeAll(async () => {
++  server = createServer(socket => {
++    open.add(socket);
++    most = Math.max(most, open.size);
++    socket.on("error", () => {});
++    socket.on("close", () => open.delete(socket));
++    // Reads, so that it sees the connection close
++    socket.resume();
++  });
++  server.listen(0, "127.0.0.1");
++  await once(server, "listening");
++  for (let i = 1; i < 64; i++) {
++    for (const port of PORTS) {
++      routes.set(`192.0.2.${i}:${port}`, (server.address() as AddressInfo).port);
++    }
++  }
++  vi.stubEnv("ENROLLMENT_BY_ADDRESS", "true");
++  vi.stubEnv("ENROLLMENT_ADDRESS_ALLOW", "192.0.2.0/24");
++  vi.stubEnv("ENROLLMENT_ADDRESS_PORTS", PORTS.join(","));
++  vi.stubEnv("ENROLLMENT_PUBLIC_API_URL", "https://api.example.test");
++  vi.stubEnv("ENROLLMENT_PUBLIC_APP_URL", "https://app.example.test");
++});
++
++afterAll(async () => {
++  open.forEach(socket => socket.destroy());
++  server.close();
++  vi.unstubAllEnvs();
++  await testPrisma.$disconnect();
++});
++
++it("opens at most 16 connections to probe and 16 to pair, whatever the ports", async () => {
++  const { Probe, Start } = await import("../src/pairings");
++  const clients: EventEmitter[] = [];
++  const call = (handler: typeof Probe | typeof Start, sub: string, body: object) => {
++    const res = Object.assign(new EventEmitter(), {
++      closed: false,
++      status: () => res,
++      json: () => res,
++    });
++    clients.push(res);
++    return handler(
++      { body, session: { id_token: unsignedJwt({ sub }) } } as unknown as Request,
++      res as unknown as Response,
++    );
++  };
++
++  const calls: Promise<unknown>[] = [
++    call(Probe, "ports-one", { addresses: ["192.0.2.1-192.0.2.20"] }),
++    call(Probe, "ports-two", { addresses: ["192.0.2.21-192.0.2.40"] }),
++  ];
++  await vi.waitFor(() => expect(open.size).toBeGreaterThanOrEqual(16));
++  await new Promise(done => setTimeout(done, 300));
++  expect(most).toBe(16);
++
++  for (let i = 0; i < 8; i++) {
++    calls.push(call(Start, `ports-${i % 2}`, { address: `192.0.2.${41 + i}` }));
++  }
++  await vi.waitFor(() => expect(open.size).toBeGreaterThanOrEqual(32));
++  await new Promise(done => setTimeout(done, 300));
++  expect(most).toBe(32);
++
++  clients.forEach(client => client.emit("close"));
++  await Promise.all(calls);
++  await vi.waitFor(() => expect(open.size).toBe(0));
++});
+diff --git a/test/pairings.test.ts b/test/pairings.test.ts
+new file mode 100644
+index 0000000..68d7c86
+--- /dev/null
++++ b/test/pairings.test.ts
+@@ -0,0 +1,1134 @@
++import { createHash } from "crypto";
++import { once } from "events";
++import { mkdtempSync, rmSync, writeFileSync } from "fs";
++import * as https from "https";
++import type { Server } from "http";
++import { createRequire } from "module";
++import type { AddressInfo } from "net";
++import { tmpdir } from "os";
++import path from "path";
++import { inspect } from "util";
++import express from "express";
++import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
++
++import { certificate, FakeKvm } from "./fake-kvm";
++import { stubGoogleLogin, testPrisma, unsignedJwt } from "./setup";
++
++// The routes as src/index.ts wires them, over HTTP, against fake KVMs. As in
++// enrollment-routes.test.ts, only the login check, the signaling server and
++// the release sync are replaced.
++vi.mock("../src/webrtc-signaling", () => ({
++  activeConnections: new Map(),
++  initializeWebRTCSignaling: () => {},
++}));
++vi.mock("../src/release-sync", async importOriginal => ({
++  ...(await importOriginal<typeof import("../src/release-sync")>()),
++  scheduleReleaseSync: () => {},
++}));
++vi.mock("../src/auth", async importOriginal => {
++  const { UnauthorizedError } = await import("../src/errors");
++  return {
++    ...(await importOriginal<typeof import("../src/auth")>()),
++    authenticated: (req: express.Request, res: express.Response, next: () => void) => {
++      const sub = req.headers["x-test-user"];
++      if (!sub) throw new UnauthorizedError();
++      req.session = { id_token: unsignedJwt({ sub }) };
++      next();
++    },
++  };
++});
++
++const { routes, calls } = createRequire(import.meta.url)("./kvm-network.cjs") as {
++  routes: Map<string, number>;
++  calls: string[];
++};
++
++const PREFIX = "pairings-test-";
++const OWNER = `${PREFIX}owner`;
++const APP_URL = "https://app.example.test";
++const API_URL = "https://api.example.test";
++
++let server: Server;
++let apiUrl: string;
++let ca: { key: string; cert: string };
++const dir = mkdtempSync(path.join(tmpdir(), "cloud-api-pairings-"));
++const kvms: FakeKvm[] = [];
++
++/** A KVM at an address of its own, unless one is given. */
++let lastAddress = 0;
++async function kvmAt(
++  setup: Partial<FakeKvm> = {},
++  { address = `192.0.2.${++lastAddress}`, port = 80, tls = false } = {},
++) {
++  const kvm = new FakeKvm(`${PREFIX}${address}`, () => apiUrl, tls ? ca : undefined);
++  Object.assign(kvm, setup);
++  kvms.push(kvm);
++  routes.set(`${address}:${port}`, await kvm.listen());
++  return { kvm, address };
++}
++
++function post(path: string, body: unknown, user: string | null = OWNER) {
++  return fetch(`${apiUrl}/devices/pairings${path}`, {
++    method: "POST",
++    headers: {
++      "content-type": "application/json",
++      ...(user && { "x-test-user": user }),
++    },
++    body: typeof body === "string" ? body : JSON.stringify(body),
++  });
++}
++const probe = (addresses: unknown, user?: string) => post("/probe", { addresses }, user);
++const complete = (body: object, user?: string) => post("/complete", body, user);
++
++/** A user of its own, for a test that uses up a limit or counts calls. */
++let users = 0;
++async function newUser() {
++  const googleId = `${PREFIX}user-${++users}`;
++  await testPrisma.user.create({ data: { googleId } });
++  return googleId;
++}
++
++beforeAll(async () => {
++  ca = certificate(true);
++  writeFileSync(path.join(dir, "ca.pem"), ca.cert);
++  vi.stubEnv("PORT", "0");
++  vi.stubEnv("COOKIE_SECRET", "pairings-test-cookie-secret");
++  vi.stubEnv("API_HOSTNAME", API_URL);
++  vi.stubEnv("APP_HOSTNAME", APP_URL);
++  vi.stubEnv("REAL_IP_HEADER", "x-real-ip");
++  vi.stubEnv("ENROLLMENT_BY_ADDRESS", "true");
++  vi.stubEnv("ENROLLMENT_ADDRESS_ALLOW", "192.0.2.0/24,127.0.0.0/8");
++  vi.stubEnv("ENROLLMENT_PUBLIC_API_URL", `${API_URL}/`);
++  vi.stubEnv("ENROLLMENT_PUBLIC_APP_URL", APP_URL);
++  vi.stubEnv("ENROLLMENT_CA_FILE", path.join(dir, "ca.pem"));
++  stubGoogleLogin("pairings-test-client", "pairings-test-secret");
++
++  const listen = vi.spyOn(express.application, "listen");
++  await import("../src/index");
++  server = listen.mock.results[0].value as Server;
++  if (!server.listening) await once(server, "listening");
++  apiUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
++  await testPrisma.user.create({ data: { googleId: OWNER } });
++});
++
++afterEach(async () => {
++  kvms.splice(0).forEach(kvm => kvm.close());
++  routes.clear();
++  calls.length = 0;
++  await testPrisma.deviceEnrollment.deleteMany({
++    where: { deviceId: { startsWith: PREFIX } },
++  });
++  await testPrisma.device.deleteMany({ where: { id: { startsWith: PREFIX } } });
++});
++
++afterAll(async () => {
++  await testPrisma.user.deleteMany({ where: { googleId: { startsWith: PREFIX } } });
++  server.closeAllConnections();
++  await new Promise(resolve => server.close(resolve));
++  const { prisma } = await import("../src/db");
++  await prisma.$disconnect();
++  rmSync(dir, { recursive: true });
++  vi.unstubAllEnvs();
++  vi.restoreAllMocks();
++});
++
++const nothingKnown = { authMode: null, adopted: null, pending: null, isSetup: null };
++
++it("reports byAddress in the enrollment settings", async () => {
++  const response = await fetch(`${apiUrl}/devices/enrollments/settings`, {
++    headers: { "x-test-user": OWNER },
++  });
++  expect(await response.json()).toEqual({ pendingList: false, byAddress: true });
++});
++
++it("quotes nothing of a body it cannot parse, on any route", async () => {
++  const json = "application/json";
++  for (const route of ["/probe", "", "/complete", "/COMPLETE/"]) {
++    for (const [body, type] of [
++      // The parser's message has what is around the word
++      ['{"password":hunter2}', json],
++      ['{"setLocalPassword":"x"hunter2', json],
++      ["hunter2", json],
++      [`{"password":"${"hunter2".repeat(20_000)}"}`, json],
++      ["{}", `${json}; charset=hunter2`],
++    ]) {
++      const response = await fetch(`${apiUrl}/devices/pairings${route}`, {
++        method: "POST",
++        headers: { "content-type": type, "x-test-user": OWNER },
++        body,
++      });
++      const text = await response.text();
++      expect(text).not.toMatch(/hunter/i);
++      expect([response.status, JSON.parse(text).message]).toEqual([
++        422,
++        "Malformed body",
++      ]);
++    }
++  }
++});
++
++it("needs a session on each route", async () => {
++  for (const route of ["/probe", "", "/complete"]) {
++    expect((await post(route, { address: "192.0.2.1" }, null)).status).toBe(401);
++  }
++  expect(calls).toEqual([]);
++});
++
++describe("probe", () => {
++  it("tells what is at each address, and why it cannot be paired", async () => {
++    const open = await kvmAt();
++    const locked = await kvmAt({ authMode: "password" });
++    const fresh = await kvmAt({ authMode: "" });
++    const adopted = await kvmAt({ adopted: true, pending: true });
++    const pending = await kvmAt({ pending: true });
++    const old = await kvmAt({
++      on: {
++        "/cloud/pairing": (_req, res) => res.writeHead(404).end("404 page not found"),
++      },
++    });
++
++    const response = await probe([
++      `${open.address}-${old.address}`,
++      "192.0.2.200",
++      "203.0.113.1",
++      "127.0.0.1",
++      // Named twice, answered once
++      open.address,
++    ]);
++
++    expect(response.status).toBe(200);
++    const kvm = {
++      reachable: true,
++      supported: true,
++      adopted: false,
++      pending: false,
++      isSetup: true,
++    };
++    const none = { reachable: false, supported: false, ...nothingKnown };
++    expect(await response.json()).toEqual([
++      { address: open.address, ...kvm, authMode: "noPassword" },
++      { address: locked.address, ...kvm, authMode: "password" },
++      { address: fresh.address, ...kvm, authMode: "", isSetup: false },
++      {
++        address: adopted.address,
++        ...kvm,
++        authMode: "noPassword",
++        adopted: true,
++        pending: true,
++        reason: "adopted",
++      },
++      {
++        address: pending.address,
++        ...kvm,
++        authMode: "noPassword",
++        pending: true,
++        reason: "pending",
++      },
++      {
++        address: old.address,
++        reachable: true,
++        supported: false,
++        ...nothingKnown,
++        isSetup: true,
++        reason: "unsupported",
++      },
++      { address: "192.0.2.200", ...none, reason: "unreachable" },
++      { address: "203.0.113.1", ...none, reason: "not_allowed" },
++      { address: "127.0.0.1", ...none, reason: "not_allowed" },
++    ]);
++    // Only the ports of the settings, and nothing outside the list. Loopback
++    // is in the list and refused all the same.
++    expect(calls.filter(call => call.startsWith("203."))).toEqual([]);
++    expect(new Set(calls.map(call => call.split(":")[1]))).toEqual(
++      new Set(["80", "443"]),
++    );
++    expect(open.kvm.requests).toEqual([
++      { method: "GET", url: "/device/status", body: undefined },
++      { method: "GET", url: "/cloud/pairing", body: undefined },
++    ]);
++  });
++
++  it("tells a closed port, another service and a hostile one apart in nothing", async () => {
++    const elsewhere = await kvmAt({}, { address: "203.0.113.7" });
++    const status = (handler: FakeKvm["on"][string]) =>
++      kvmAt({ on: { "/device/status": handler } });
++    const trickle: NodeJS.Timeout[] = [];
++    const services = {
++      redirect: await status((_req, res) =>
++        res.writeHead(302, { location: "http://203.0.113.7/device/status" }).end(),
++      ),
++      "redirect with an answer": await status((_req, res) =>
++        res.writeHead(307, { location: "http://203.0.113.7/" }).end('{"isSetup":true}'),
++      ),
++      "another service": await status((_req, res) => res.end("<h1>router admin</h1>")),
++      "wrong types": await status((_req, res) => res.end('{"isSetup":"yes"}')),
++      "too large": await status((_req, res) => {
++        res.end(JSON.stringify({ isSetup: true, pad: "p".repeat(17 * 1024) }));
++      }),
++      "too large headers": await status((_req, res) => {
++        res.setHeader("x-pad", "p".repeat(9 * 1024));
++        res.end('{"isSetup":true}');
++      }),
++      silent: await status(() => {}),
++      "never done": await status((_req, res) => {
++        res.write('{"isSetup":true');
++        trickle.push(setInterval(() => res.write(" "), 200));
++      }),
++    };
++    const started = Date.now();
++    let response: globalThis.Response;
++    let took: number;
++    try {
++      response = await probe(Object.values(services).map(service => service.address));
++      took = Date.now() - started;
++    } finally {
++      trickle.forEach(clearInterval);
++    }
++
++    expect(await response.json()).toEqual(
++      Object.values(services).map(({ address }) => ({
++        address,
++        reachable: false,
++        supported: false,
++        ...nothingKnown,
++        reason: "unreachable",
++      })),
++    );
++    expect(took).toBeGreaterThanOrEqual(2990);
++    expect(took).toBeLessThan(5000);
++    // One look each, and no redirect followed
++    for (const { kvm } of Object.values(services)) expect(kvm.requests).toHaveLength(1);
++    expect(elsewhere.kvm.requests).toEqual([]);
++    expect(calls.filter(call => call.startsWith("203."))).toEqual([]);
++
++    // A port that refuses at once takes as long
++    const closed = Date.now();
++    await probe(["192.0.2.201"]);
++    expect(Date.now() - closed).toBeGreaterThanOrEqual(2990);
++  });
++
++  it("keeps its deadline when the clock is set back", { timeout: 10_000 }, async () => {
++    const { address } = await kvmAt({
++      on: {
++        "/device/status": (_req, res) => {
++          const now = Date.now.bind(Date);
++          vi.spyOn(Date, "now").mockImplementation(() => now() - 60_000);
++          res.end('{"isSetup":true}');
++        },
++        "/cloud/pairing": () => {},
++      },
++    });
++    const started = performance.now();
++    try {
++      const [found] = await (await probe([address], await newUser())).json();
++      expect(found.reason).toBe("unreachable");
++    } finally {
++      vi.mocked(Date.now).mockRestore();
++    }
++    expect(performance.now() - started).toBeLessThan(5000);
++  });
++
++  it("passes on the fields it knows and nothing else of an answer", async () => {
++    const { address } = await kvmAt({
++      on: {
++        "/device/status": (_req, res) => res.end('{"isSetup":true,"secret":"s3cret"}'),
++        "/cloud/pairing": (_req, res) =>
++          res.end(
++            '{"supported":true,"authMode":"password","adopted":false,"pending":false,"address":"x","reason":"s3cret","secret":"s3cret"}',
++          ),
++      },
++    });
++    const text = await (await probe([address])).text();
++    expect(text).not.toContain("s3cret");
++    expect(JSON.parse(text)).toEqual([
++      {
++        address,
++        reachable: true,
++        supported: true,
++        authMode: "password",
++        adopted: false,
++        pending: false,
++        isSetup: true,
++      },
++    ]);
++  });
++
++  it("calls a KVM that serves TLS on 443, with a certificate nobody can verify", async () => {
++    const { kvm, address } = await kvmAt();
++    const { kvm: secure } = await kvmAt(
++      { authMode: "password" },
++      { address, port: 443, tls: true },
++    );
++
++    const [found] = await (await probe([address])).json();
++    expect(found).toMatchObject({ reachable: true, authMode: "password" });
++
++    // What follows goes over TLS alone
++    const paired = await complete({ address, password: secure.password });
++    expect(paired.status).toBe(200);
++    expect(secure.asked("/cloud/pairing/complete")).toHaveLength(1);
++    expect(kvm.asked("/cloud/pairing/complete")).toHaveLength(0);
++
++    // Every other request of this process still verifies certificates
++    const port = routes.get(`${address}:443`);
++    await expect(
++      new Promise((resolve, reject) =>
++        https.get(`https://127.0.0.1:${port}/device/status`, resolve).on("error", reject),
++      ),
++    ).rejects.toThrow(/self-signed/);
++  });
++
++  it.each([
++    ["nothing", undefined],
++    ["an empty list", []],
++    ["a string", "192.0.2.1"],
++    ["a name", ["localhost"]],
++    ["a number", [3221225985]],
++    ["a decimal address", ["3221225985"]],
++    ["a mapped address", ["::ffff:192.0.2.1"]],
++    ["a URL", ["http://192.0.2.1/"]],
++    ["a long string", ["1".repeat(50_000)]],
++    ["more than 256 in a CIDR", ["192.0.2.0/23"]],
++    ["all of IPv6", ["::/0"]],
++    ["more than 256 in all", ["192.0.2.0/24", "198.51.100.1"]],
++    ["more than 256 entries", Array(257).fill("192.0.2.1")],
++  ])("answers 422 for %s, at once and without a call", async (_, addresses) => {
++    const started = Date.now();
++    expect((await probe(addresses)).status).toBe(422);
++    expect(Date.now() - started).toBeLessThan(1000);
++    expect(calls).toEqual([]);
++  });
++
++  it("calls 8 addresses at a time for all users, one probe for each user", async () => {
++    let open = 0;
++    let most = 0;
++    const slow = await kvmAt({
++      on: {
++        "/device/status": (_req, res) => {
++          most = Math.max(most, ++open);
++          setTimeout(() => {
++            open--;
++            res.end('{"isSetup":true}');
++          }, 100);
++        },
++      },
++    });
++    const port = routes.get(`${slow.address}:80`)!;
++    for (let i = 100; i < 148; i++) routes.set(`192.0.2.${i}:80`, port);
++    const [one, two] = [await newUser(), await newUser()];
++
++    const first = probe(["192.0.2.100-192.0.2.123"], one);
++    const second = probe(["192.0.2.124-192.0.2.147"], two);
++    await vi.waitFor(() => expect(open).toBe(8));
++    const again = await probe(["192.0.2.100"], one);
++
++    expect(again.status).toBe(429);
++    expect((await again.json()).error).toBe("busy");
++    for (const response of [await first, await second]) {
++      const answers: { reachable: boolean }[] = await response.json();
++      expect(answers.filter(answer => answer.reachable)).toHaveLength(24);
++    }
++    expect(most).toBe(8);
++    // And the user can probe again
++    expect((await probe(["203.0.113.1"], one)).status).toBe(200);
++  });
++
++  it("lets another user's one address in while a user probes many", async () => {
++    const [one, two] = [await newUser(), await newUser()];
++    const { kvm, address } = await kvmAt({ on: { "/device/status": () => {} } });
++    const port = routes.get(`${address}:80`)!;
++    for (let i = 100; i < 200; i++) routes.set(`192.0.2.${i}:80`, port);
++    const quick = await kvmAt();
++
++    const leave = new AbortController();
++    const many = fetch(`${apiUrl}/devices/pairings/probe`, {
++      method: "POST",
++      headers: { "content-type": "application/json", "x-test-user": one },
++      body: JSON.stringify({ addresses: ["192.0.2.100-192.0.2.199"] }),
++      signal: leave.signal,
++    }).catch(() => {});
++    await vi.waitFor(() => expect(kvm.requests).toHaveLength(8));
++    const started = performance.now();
++    const [found] = await (await probe([quick.address], two)).json();
++    const took = performance.now() - started;
++    leave.abort();
++    await many;
++
++    expect(found).toMatchObject({ supported: true });
++    // The first 8 silent addresses take 3 seconds, all 100 take 39
++    expect(took).toBeLessThan(5000);
++  });
++
++  it("stops when the user goes away", async () => {
++    const user = await newUser();
++    const { kvm, address } = await kvmAt({ on: { "/device/status": () => {} } });
++    const port = routes.get(`${address}:80`)!;
++    for (let i = 100; i < 150; i++) routes.set(`192.0.2.${i}:80`, port);
++
++    const leave = new AbortController();
++    const left = fetch(`${apiUrl}/devices/pairings/probe`, {
++      method: "POST",
++      headers: { "content-type": "application/json", "x-test-user": user },
++      body: JSON.stringify({ addresses: ["192.0.2.100-192.0.2.149"] }),
++      signal: leave.signal,
++    }).catch(() => {});
++    await vi.waitFor(() => expect(kvm.requests).toHaveLength(8));
++    leave.abort();
++    await left;
++
++    // The 8 calls that ran are hung up on, and the user can probe again
++    await vi.waitFor(() => expect(kvm.hungUp).toBe(8));
++    expect((await probe(["203.0.113.1"], user)).status).toBe(200);
++    expect(kvm.requests).toHaveLength(8);
++  });
++
++  it("limits a user to 1024 addresses a minute", async () => {
++    const user = await newUser();
++    for (let i = 0; i < 4; i++) {
++      expect((await probe(["203.0.113.0/24"], user)).status).toBe(200);
++    }
++    const over = await probe(["203.0.113.1"], user);
++    expect(over.status).toBe(429);
++    expect(over.headers.get("retry-after")).toMatch(/^\d+$/);
++    expect(calls).toEqual([]);
++  });
++});
++
++describe("start", () => {
++  it.each(["noPassword", ""] as const)(
++    "asks a KVM in mode '%s' for a code",
++    async authMode => {
++      const { kvm, address } = await kvmAt({ authMode });
++      const response = await post("", { address });
++      expect(response.status).toBe(201);
++      expect(await response.json()).toEqual({
++        pairingId: "pairing-1",
++        mode: "code",
++        expiresAt: expect.stringMatching(/^\d{4}-.*Z$/),
++      });
++      expect(kvm.asked("/cloud/pairing/start")).toEqual([
++        { method: "POST", url: "/cloud/pairing/start", body: {} },
++      ]);
++    },
++  );
++
++  it("starts nothing on a KVM with a password", async () => {
++    const { kvm, address } = await kvmAt({ authMode: "password" });
++    const response = await post("", { address });
++    expect(response.status).toBe(200);
++    expect(await response.json()).toEqual({ mode: "password" });
++    expect(kvm.asked("/cloud/pairing/start")).toEqual([]);
++  });
++
++  it("refuses with a code for the UI", async () => {
++    const refused = async (setup: Partial<FakeKvm>) => {
++      const { address } = await kvmAt(setup);
++      const response = await post("", { address });
++      return [response.status, (await response.json()).error];
++    };
++    const start = (status: number, body: string) => ({
++      on: {
++        "/cloud/pairing/start": ((_req, res) =>
++          res.writeHead(status).end(body)) as FakeKvm["on"][string],
++      },
++    });
++
++    expect(await refused({ adopted: true, authMode: "password" })).toEqual([
++      409,
++      "adopted",
++    ]);
++    expect(await refused({ pending: true })).toEqual([409, "pending"]);
++    expect(await refused(start(409, '{"error":"adopted"}'))).toEqual([409, "adopted"]);
++    expect(await refused(start(409, '{"error":"s3cret"}'))).toEqual([502, "unreachable"]);
++    expect(await refused(start(429, "{}"))).toEqual([429, "rate_limited"]);
++    expect(await refused(start(500, "s3cret"))).toEqual([502, "unreachable"]);
++    expect(
++      await refused(
++        start(201, '{"pairingId":"<b>s3cret</b>","expiresAt":"2030-01-01T00:00:00Z"}'),
++      ),
++    ).toEqual([502, "unreachable"]);
++    expect(await refused(start(201, '{"pairingId":"a","expiresAt":"s3cret"}'))).toEqual([
++      502,
++      "unreachable",
++    ]);
++    const old = {
++      "/cloud/pairing": ((_req, res) => res.end("<html>")) as FakeKvm["on"][string],
++    };
++    expect(await refused({ on: old })).toEqual([409, "unsupported"]);
++  });
++
++  it("calls nothing outside the allow list, nor an address it cannot read", async () => {
++    for (const address of ["203.0.113.1", "127.0.0.1", "2001:db8::1"]) {
++      const response = await post("", { address });
++      expect(response.status).toBe(403);
++      expect((await response.json()).error).toBe("not_allowed");
++    }
++    for (const address of [undefined, 1, "", "localhost", "192.0.2.01", "192.0.2.0/24"]) {
++      expect((await post("", { address })).status).toBe(422);
++    }
++    expect(calls).toEqual([]);
++  });
++
++  it("limits a user to 10 calls a minute for one address", async () => {
++    const user = await newUser();
++    for (let i = 0; i < 10; i++) {
++      expect((await post("", { address: "203.0.113.1" }, user)).status).toBe(403);
++    }
++    expect((await post("", { address: "203.0.113.1" }, user)).status).toBe(429);
++    const guess = { address: "203.0.113.1", password: "x" };
++    expect((await complete(guess, user)).status).toBe(429);
++    expect((await post("", { address: "203.0.113.2" }, user)).status).toBe(403);
++  });
++});
++
++describe("complete", () => {
++  const deviceOf = (kvm: FakeKvm) =>
++    testPrisma.device.findUnique({
++      where: { id: kvm.deviceId },
++      include: { user: true },
++    });
++
++  it("adopts a KVM for the user with the code it shows", async () => {
++    const { kvm, address } = await kvmAt();
++    const { pairingId } = await (await post("", { address })).json();
++
++    const response = await complete({
++      address,
++      pairingId,
++      code: kvm.code,
++      name: "Rack 1",
++    });
++
++    expect(response.status).toBe(200);
++    expect(await response.json()).toEqual({ deviceId: kvm.deviceId, name: "Rack 1" });
++    expect(await deviceOf(kvm)).toMatchObject({
++      name: "Rack 1",
++      user: { googleId: OWNER },
++    });
++  });
++
++  it("tells the KVM where this cloud is from the settings, not from the request", async () => {
++    const { kvm, address } = await kvmAt({ authMode: "" });
++    const proof = {
++      pairingId: "pairing-1",
++      code: kvm.code,
++      setLocalPassword: "new password",
++    };
++    const response = await complete({
++      address,
++      ...proof,
++      cloudApiUrl: "https://evil.example.test",
++      cloudAppUrl: "https://evil.example.test",
++      extraCaPem: "evil",
++      sendScreen: true,
++    });
++    expect(response.status).toBe(200);
++    expect(kvm.asked("/cloud/pairing/complete").map(({ body }) => body)).toEqual([
++      {
++        ...proof,
++        cloudApiUrl: API_URL,
++        cloudAppUrl: APP_URL,
++        extraCaPem: ca.cert,
++        pairingNonce: expect.stringMatching(/^[0-9a-f]{64}$/),
++        sendScreen: false,
++      },
++    ]);
++  });
++
++  it("gives a password only to a KVM that asks for one", async () => {
++    const open = await kvmAt();
++    const locked = await kvmAt({ authMode: "password" });
++    const code = { pairingId: "pairing-1", code: "BCDF-GHJK" };
++    const refused = async (body: object) => {
++      const response = await complete(body);
++      return [response.status, (await response.json()).error];
++    };
++
++    expect(await refused({ address: open.address, password: "x" })).toEqual([
++      403,
++      "wrong_proof",
++    ]);
++    expect(await refused({ address: locked.address, ...code })).toEqual([
++      403,
++      "wrong_proof",
++    ]);
++    expect(
++      await refused({ address: open.address, ...code, setLocalPassword: "new password" }),
++    ).toEqual([422, "invalid"]);
++    for (const { kvm } of [open, locked]) {
++      expect(kvm.asked("/cloud/pairing/complete")).toEqual([]);
++    }
++  });
++
++  it.each([
++    ["no proof", {}],
++    ["a code without its pairing", { code: "BCDF-GHJK" }],
++    ["a pairing without its code", { pairingId: "pairing-1" }],
++    ["both proofs", { pairingId: "p", code: "BCDF-GHJK", password: "x" }],
++    ["a password that is not text", { password: { a: 1 } }],
++    ["an empty password", { password: "" }],
++    ["an endless password", { password: "x".repeat(257) }],
++    [
++      "a new password that is not text",
++      { pairingId: "p", code: "c", setLocalPassword: 1 },
++    ],
++    ["a pairing that is a path", { pairingId: "../x", code: "BCDF-GHJK" }],
++    ["a name that is not text", { password: "x", name: 1 }],
++  ])("answers 422 for %s before any call", async (_, body) => {
++    const response = await complete({ address: "192.0.2.1", ...body }, await newUser());
++    expect(response.status).toBe(422);
++    expect(calls).toEqual([]);
++  });
++
++  it("answers 401 for a user it does not know before any call", async () => {
++    const response = await complete(
++      { address: "192.0.2.1", password: "x" },
++      `${PREFIX}nobody`,
++    );
++    expect(response.status).toBe(401);
++    expect(calls).toEqual([]);
++  });
++
++  it("passes on the KVM's refusals, in its own words", async () => {
++    const refused = async (status: number, body: object) => {
++      const { address } = await kvmAt({
++        authMode: "password",
++        on: {
++          "/cloud/pairing/complete": (_req, res) =>
++            res
++              .writeHead(status, { location: "http://203.0.113.7/" })
++              .end(JSON.stringify(body)),
++        },
++      });
++      const response = await complete({ address, password: "x" });
++      const text = await response.text();
++      expect(text).not.toContain("s3cret");
++      return [response.status, JSON.parse(text).error];
++    };
++    const detail = "s3cret";
++
++    expect(await refused(403, { error: detail })).toEqual([403, "wrong_proof"]);
++    expect(await refused(409, { error: "adopted", detail })).toEqual([409, "adopted"]);
++    expect(await refused(409, { error: "pending", detail })).toEqual([409, "pending"]);
++    expect(await refused(422, { error: detail })).toEqual([422, "invalid"]);
++    expect(await refused(429, { error: detail })).toEqual([429, "rate_limited"]);
++    expect(await refused(502, { error: "cloud_unreachable", detail })).toEqual([
++      502,
++      "cloud_unreachable",
++    ]);
++    expect(await refused(502, { error: "cloud_tls", detail })).toEqual([
++      502,
++      "cloud_tls",
++    ]);
++    expect(await refused(502, { error: detail })).toEqual([502, "unreachable"]);
++    expect(await refused(307, {})).toEqual([502, "unreachable"]);
++    expect(await refused(200, { deviceId: detail })).toEqual([502, "unreachable"]);
++    expect(await refused(200, { deviceId: 1, userCode: "BCDF-GHJK" })).toEqual([
++      502,
++      "unreachable",
++    ]);
++    expect(await refused(200, { deviceId: "\0", userCode: "BCDF-GHJK" })).toEqual([
++      502,
++      "unreachable",
++    ]);
++    expect(await refused(200, { deviceId: "d", userCode: "s3cret" })).toEqual([
++      502,
++      "claim_failed",
++    ]);
++    expect(calls.filter(call => call.startsWith("203."))).toEqual([]);
++  });
++
++  it("claims no other device's enrollment that a hostile KVM names", async () => {
++    // Asked to be enrolled before the call
++    const earlier = (await kvmAt()).kvm;
++    const { userCode } = await earlier.enroll();
++    // Asks during the call
++    const meanwhile = (await kvmAt()).kvm;
++    const second = (await kvmAt()).kvm;
++
++    const answers = [
++      // The id and the code of one and the same device, asked for meanwhile
++      async () => ({ ...(await second.enroll()), deviceId: second.deviceId }),
++      async (kvm: FakeKvm, nonce: string) => {
++        await kvm.enroll(nonce);
++        return { deviceId: second.deviceId, userCode: (await second.enroll()).userCode };
++      },
++      async () => ({ deviceId: earlier.deviceId, userCode }),
++      async (kvm: FakeKvm) => ({ deviceId: kvm.deviceId, userCode }),
++      async (kvm: FakeKvm, nonce: string) => {
++        await kvm.enroll(nonce);
++        return { deviceId: kvm.deviceId, userCode };
++      },
++      async (kvm: FakeKvm) => ({ ...(await meanwhile.enroll()), deviceId: kvm.deviceId }),
++    ];
++    for (const answer of answers) {
++      const { kvm, address } = await kvmAt({ authMode: "password" });
++      kvm.on["/cloud/pairing/complete"] = async (_req, res, body) =>
++        res.end(JSON.stringify(await answer(kvm, JSON.parse(body).pairingNonce)));
++      const response = await complete({ address, password: kvm.password });
++      expect(response.status).toBe(502);
++      expect((await response.json()).error).toBe("claim_failed");
++    }
++
++    expect(await testPrisma.device.count({ where: { id: { startsWith: PREFIX } } })).toBe(
++      0,
++    );
++    for (const { deviceId } of [earlier, meanwhile, second]) {
++      const rows = await testPrisma.deviceEnrollment.findMany({ where: { deviceId } });
++      expect(rows.map(row => row.status)).toEqual(["pending"]);
++    }
++  });
++
++  it("gives each of two users at one address only what their own call led to", async () => {
++    const [one, two] = [await newUser(), await newUser()];
++    const { kvm, address } = await kvmAt({ authMode: "password" });
++    const { password } = kvm;
++    // Two devices behind the address, one for each call. The answers wait for
++    // each other, and with `crossed` each names what the other call led to.
++    const both = async (crossed: boolean) => {
++      const made: { deviceId: string; userCode: string }[] = [];
++      kvm.on["/cloud/pairing/complete"] = async (_req, res, body) => {
++        const { pairingNonce } = JSON.parse(body);
++        const at = made.push({ deviceId: "", userCode: "" }) - 1;
++        const device = new FakeKvm(`${PREFIX}${crossed}-${at}`, () => apiUrl);
++        const { userCode } = await device.enroll(pairingNonce);
++        made[at] = { deviceId: device.deviceId, userCode };
++        await vi.waitFor(() => {
++          expect(made.filter(({ userCode }) => userCode)).toHaveLength(2);
++        });
++        res.end(JSON.stringify(made[crossed ? 1 - at : at]));
++      };
++      const responses = await Promise.all(
++        [one, two].map(user => complete({ address, password }, user)),
++      );
++      return Promise.all(
++        responses.map(async res => ({ status: res.status, body: await res.json() })),
++      );
++    };
++
++    for (const { status, body } of await both(true)) {
++      expect([status, body.error]).toEqual([502, "claim_failed"]);
++    }
++    expect(await testPrisma.device.count({ where: { id: { startsWith: PREFIX } } })).toBe(
++      0,
++    );
++
++    const answers = await both(false);
++    expect(new Set(answers.map(({ body }) => body.deviceId)).size).toBe(2);
++    for (const [at, user] of [one, two].entries()) {
++      const { deviceId } = answers[at].body;
++      const device = await testPrisma.device.findUnique({
++        where: { id: deviceId },
++        include: { user: true },
++      });
++      expect(device?.user.googleId).toBe(user);
++    }
++  });
++
++  describe("whose client goes away", () => {
++    /** A complete call that the client can leave. */
++    const leaving = (body: object) => {
++      const leave = new AbortController();
++      const left = fetch(`${apiUrl}/devices/pairings/complete`, {
++        method: "POST",
++        headers: { "content-type": "application/json", "x-test-user": OWNER },
++        body: JSON.stringify(body),
++        signal: leave.signal,
++      }).then(
++        () => "answered",
++        () => "left",
++      );
++      return async () => {
++        leave.abort();
++        expect(await left).toBe("left");
++      };
++    };
++    const expectNothingLeft = async (kvm: FakeKvm) => {
++      const { deviceId } = kvm;
++      expect(await deviceOf(kvm)).toBeNull();
++      expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(0);
++    };
++
++    it("sends no proof when that is while it looks for the KVM", async () => {
++      const { kvm, address } = await kvmAt({ authMode: "password" });
++      kvm.on["/device/status"] = (_req, res) =>
++        void setTimeout(() => res.end('{"isSetup":true}'), 500);
++      const leave = leaving({ address, password: kvm.password });
++      await vi.waitFor(() => expect(kvm.requests).toHaveLength(1));
++      await leave();
++
++      await vi.waitFor(() => expect(kvm.hungUp).toBe(1));
++      await new Promise(done => setTimeout(done, 800));
++      expect(kvm.requests.map(({ url }) => url)).toEqual(["/device/status"]);
++    });
++
++    it("hangs up on the KVM and withdraws what it asked for", async () => {
++      const { kvm, address } = await kvmAt({ authMode: "password", slowMs: 5000 });
++      const { deviceId, password } = kvm;
++      const leave = leaving({ address, password });
++      await vi.waitFor(async () =>
++        expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(1),
++      );
++      await leave();
++
++      await vi.waitFor(() => expect(kvm.hungUp).toBe(1), { timeout: 1000 });
++      await vi.waitFor(() => expectNothingLeft(kvm), { timeout: 1000 });
++
++      // The user tries again, and the KVM asks with a new secret
++      Object.assign(kvm, { slowMs: 0, secret: "another" });
++      expect((await complete({ address, password })).status).toBe(200);
++      expect(await deviceOf(kvm)).toMatchObject({ user: { googleId: OWNER } });
++    });
++
++    it("does not claim when the KVM has answered already", async () => {
++      const { kvm, address } = await kvmAt({ authMode: "password" });
++      const { deviceId, password } = kvm;
++      // The claim waits for this lock, as for a request of the same device
++      let release!: () => void;
++      const released = new Promise<void>(resolve => (release = resolve));
++      let holding!: Promise<unknown>;
++      kvm.on["/cloud/pairing/complete"] = async (_req, res, body) => {
++        const { userCode } = await kvm.enroll(JSON.parse(body).pairingNonce);
++        await new Promise<void>(locked => {
++          holding = testPrisma.$transaction(
++            async tx => {
++              await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${deviceId}, 0))`;
++              locked();
++              await released;
++            },
++            { timeout: 10_000 },
++          );
++        });
++        res.end(JSON.stringify({ deviceId, userCode }));
++      };
++      const leave = leaving({ address, password });
++      await vi.waitFor(async () => {
++        const [{ waiting }] = await testPrisma.$queryRaw<{ waiting: bigint }[]>`
++          SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
++        expect(waiting).toBe(1n);
++      });
++      await leave();
++      // Until the server has seen the connection close
++      await new Promise(done => setTimeout(done, 200));
++      release();
++      await holding;
++
++      await vi.waitFor(() => expectNothingLeft(kvm));
++    });
++  });
++
++  it("never logs a password or returns it in an error", async () => {
++    const secret = "hunter2-hunter2";
++    const logged: string[] = [];
++    const spies = (["error", "warn", "log", "info", "debug"] as const).map(level =>
++      vi.spyOn(console, level).mockImplementation((...args: unknown[]) => {
++        logged.push(args.map(arg => inspect(arg, { depth: 8 })).join(" "));
++      }),
++    );
++    const echo: FakeKvm["on"][string] = (_req, res, body) =>
++      res.writeHead(403).end(JSON.stringify({ error: body, detail: body }));
++    const hostile = await kvmAt({
++      authMode: "password",
++      on: { "/cloud/pairing/complete": echo },
++    });
++    const gone = await kvmAt({
++      authMode: "password",
++      on: { "/cloud/pairing/complete": (_req, res) => res.destroy() },
++    });
++    const good = await kvmAt({ authMode: "password", password: secret });
++    const fresh = await kvmAt({ authMode: "" });
++    const { address } = good;
++    const answers: string[] = [];
++    try {
++      const code = {
++        pairingId: "pairing-1",
++        code: fresh.kvm.code,
++        setLocalPassword: secret,
++      };
++      for (const body of [
++        { address: hostile.address, password: secret },
++        { address: gone.address, password: secret },
++        { address: "203.0.113.1", password: secret },
++        { address: "192.0.2.202", password: secret },
++        { address, password: secret.repeat(20) },
++        { address, password: [secret] },
++        { address, password: secret, name: 1 },
++        { address, password: secret, setLocalPassword: secret },
++        { address: fresh.address, ...code, code: "wrong" },
++        `{"address":"${address}","password":"${secret}"x}`,
++        `{"password":"${secret}`,
++        { address, password: secret },
++        { address: fresh.address, ...code },
++      ]) {
++        const response = await post("/complete", body);
++        answers.push(`${response.status} ${await response.text()}`);
++      }
++    } finally {
++      spies.forEach(spy => spy.mockRestore());
++    }
++
++    expect(answers.map(answer => Number(answer.slice(0, 3)))).toEqual([
++      403, 502, 403, 502, 422, 422, 422, 422, 403, 422, 422, 200, 200,
++    ]);
++    // Something was logged, and no piece of the password
++    expect(logged.join("\n")).toContain("Adopted device");
++    expect([...answers, ...logged].filter(text => text.includes("hunter"))).toEqual([]);
++    const rows = await testPrisma.$queryRaw<{ row: string }[]>`
++      SELECT "DeviceEnrollment"::text AS row FROM "DeviceEnrollment"
++      UNION ALL SELECT "Device"::text FROM "Device"`;
++    expect(rows.filter(({ row }) => row.includes("hunter"))).toEqual([]);
++  });
++
++  it("waits for a KVM that takes longer than a probe may", async () => {
++    const { kvm, address } = await kvmAt({ authMode: "password", slowMs: 4000 });
++    const response = await complete({ address, password: kvm.password });
++    expect(response.status).toBe(200);
++    expect(await deviceOf(kvm)).toMatchObject({ user: { googleId: OWNER } });
++  });
++
++  it(
++    "gives up after 20 seconds, and serves others until then",
++    { timeout: 40_000 },
++    async () => {
++      const user = await newUser();
++      const stuck: Awaited<ReturnType<typeof kvmAt>>[] = [];
++      for (let i = 0; i < 4; i++) {
++        stuck.push(
++          await kvmAt({
++            authMode: "password",
++            on: { "/cloud/pairing/complete": () => {} },
++          }),
++        );
++      }
++      const quick = await kvmAt({ authMode: "password" });
++
++      const started = Date.now();
++      const waiting = stuck.map(({ address }) =>
++        complete({ address, password: "x" }, user),
++      );
++      await vi.waitFor(() =>
++        stuck.forEach(({ kvm }) =>
++          expect(kvm.asked("/cloud/pairing/complete")).toHaveLength(1),
++        ),
++      );
++
++      // Four of one user's calls run; the fifth is refused, however long they last
++      const body = { address: quick.address, password: quick.kvm.password };
++      const fifth = await complete(body, user);
++      expect(fifth.status).toBe(429);
++      expect((await fifth.json()).error).toBe("busy");
++      // Another user pairs meanwhile
++      expect((await complete(body)).status).toBe(200);
++      expect(Date.now() - started).toBeLessThan(10_000);
++
++      for (const response of await Promise.all(waiting)) {
++        expect(response.status).toBe(504);
++        expect(await response.json()).toMatchObject({
++          error: "timeout",
++          retryable: true,
++        });
++      }
++      const took = Date.now() - started;
++      expect(took).toBeGreaterThanOrEqual(19_990);
++      expect(took).toBeLessThan(24_000);
++      // The KVM sees the connection close, which is what makes it give up
++      await vi.waitFor(() => stuck.forEach(({ kvm }) => expect(kvm.hungUp).toBe(1)));
++
++      // The same call can be made again
++      const [{ kvm, address }] = stuck;
++      kvm.on = {};
++      expect((await complete({ address, password: kvm.password }, user)).status).toBe(
++        200,
++      );
++    },
++  );
++});
++
++describe("an enrollment that carries a pairing nonce", () => {
++  const NONCE = "0123456789abcdef".repeat(4);
++  const enrollments = (route: string, body?: object) =>
++    fetch(`${apiUrl}/devices/enrollments${route}`, {
++      method: body ? "POST" : "GET",
++      headers: { "content-type": "application/json", "x-test-user": OWNER },
++      body: body && JSON.stringify(body),
++    });
++  const device = () => new FakeKvm(`${PREFIX}nonce-${++lastAddress}`, () => apiUrl);
++
++  it("is out of reach of every route that takes a code, and of the list", async () => {
++    vi.stubEnv("ENROLLMENT_PENDING_LIST", "true");
++    try {
++      const paired = device();
++      const own = device();
++      const { userCode } = await paired.enroll(NONCE);
++      const { userCode: ownCode } = await own.enroll();
++      expect(userCode).toMatch(/^[A-Z]{4}-[A-Z]{4}$/);
++
++      expect((await enrollments("/claim", { userCode })).status).toBe(404);
++      expect((await enrollments("/reject", { userCode })).status).toBe(404);
++      expect((await enrollments(`/lookup?userCode=${userCode}`)).status).toBe(404);
++      expect((await enrollments(`/screen?userCode=${userCode}`)).status).toBe(404);
++      const list: { userCode: string }[] = await (await enrollments("")).json();
++      const codes = list.map(entry => entry.userCode);
++      expect(codes).toContain(ownCode);
++      expect(codes).not.toContain(userCode);
++      expect(JSON.stringify(list)).not.toMatch(/nonce(?!-)/i);
++
++      // It is still there for its call, and the device's own is as before
++      const { deviceId } = paired;
++      expect(
++        await testPrisma.deviceEnrollment.findFirst({ where: { deviceId } }),
++      ).toMatchObject({
++        status: "pending",
++        // Not the nonce itself
++        pairingNonceHash: createHash("sha256").update(NONCE).digest("hex"),
++      });
++      expect((await enrollments("/claim", { userCode: ownCode })).status).toBe(200);
++      expect(await testPrisma.device.count({ where: { id: deviceId } })).toBe(0);
++    } finally {
++      vi.stubEnv("ENROLLMENT_PENDING_LIST", undefined);
++    }
++  });
++
++  it("answers 422 for a nonce that is not 64 lower-case hex characters", async () => {
++    const deviceId = `${PREFIX}malformed`;
++    const secretHash = createHash("sha256").update(deviceId).digest("hex");
++    for (const pairingNonce of [
++      "",
++      NONCE.slice(1),
++      `${NONCE}0`,
++      NONCE.toUpperCase(),
++      `${NONCE}\n`,
++      "g".repeat(64),
++      1,
++      null,
++      [NONCE],
++    ]) {
++      // Each from an address of its own, as an address may ask 10 times a minute
++      const response = await fetch(`${apiUrl}/devices/enrollments`, {
++        method: "POST",
++        headers: {
++          "content-type": "application/json",
++          "x-real-ip": `nonce-${Math.random()}`,
++        },
++        body: JSON.stringify({ deviceId, secretHash, pairingNonce }),
++      });
++      expect([pairingNonce, response.status]).toEqual([pairingNonce, 422]);
++    }
++    expect(await testPrisma.deviceEnrollment.count({ where: { deviceId } })).toBe(0);
++  });
++
++  it("is one for each nonce, and does not change how it was asked for", async () => {
++    const first = device();
++    expect((await first.enroll(NONCE)).userCode).toBeTruthy();
++    // The device repeats its request
++    expect((await first.enroll(NONCE)).userCode).toBeTruthy();
++    // The same request on its own, and another device with the nonce
++    expect(await first.enroll()).toMatchObject({ name: "ConflictError" });
++    expect(await device().enroll(NONCE)).toMatchObject({ name: "ConflictError" });
++    expect(
++      await testPrisma.deviceEnrollment.count({
++        where: { deviceId: { startsWith: PREFIX } },
++      }),
++    ).toBe(1);
++  });
++});
+-- 
+2.53.0
+
