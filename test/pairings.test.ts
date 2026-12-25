@@ -141,6 +141,32 @@ it("reports byAddress in the enrollment settings", async () => {
   expect(await response.json()).toEqual({ pendingList: false, byAddress: true });
 });
 
+it("quotes nothing of a body it cannot parse, on any route", async () => {
+  const json = "application/json";
+  for (const route of ["/probe", "", "/complete", "/COMPLETE/"]) {
+    for (const [body, type] of [
+      // The parser's message has what is around the word
+      ['{"password":hunter2}', json],
+      ['{"setLocalPassword":"x"hunter2', json],
+      ["hunter2", json],
+      [`{"password":"${"hunter2".repeat(20_000)}"}`, json],
+      ["{}", `${json}; charset=hunter2`],
+    ]) {
+      const response = await fetch(`${apiUrl}/devices/pairings${route}`, {
+        method: "POST",
+        headers: { "content-type": type, "x-test-user": OWNER },
+        body,
+      });
+      const text = await response.text();
+      expect(text).not.toMatch(/hunter/i);
+      expect([response.status, JSON.parse(text).message]).toEqual([
+        422,
+        "Malformed body",
+      ]);
+    }
+  }
+});
+
 it("needs a session on each route", async () => {
   for (const route of ["/probe", "", "/complete"]) {
     expect((await post(route, { address: "192.0.2.1" }, null)).status).toBe(401);
@@ -921,7 +947,7 @@ describe("complete", () => {
     }
 
     expect(answers.map(answer => Number(answer.slice(0, 3)))).toEqual([
-      403, 502, 403, 502, 422, 422, 422, 422, 403, 500, 500, 200, 200,
+      403, 502, 403, 502, 422, 422, 422, 422, 403, 422, 422, 200, 200,
     ]);
     // Something was logged, and no piece of the password
     expect(logged.join("\n")).toContain("Adopted device");

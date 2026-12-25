@@ -8,7 +8,13 @@ import {
   deviceName,
   withdrawPairing,
 } from "./enrollments";
-import { ConflictError, NotFoundError, UnprocessableEntityError } from "./errors";
+import {
+  ConflictError,
+  HttpError,
+  InternalServerError,
+  NotFoundError,
+  UnprocessableEntityError,
+} from "./errors";
 import { parseIp, parseRange, toIp, type Ip } from "./ip";
 import {
   completePairing,
@@ -69,6 +75,21 @@ const refuse = (res: express.Response, error: ErrorCode) => {
     error,
     ...(error === "timeout" && { retryable: true }),
   });
+};
+
+/**
+ * For what goes wrong on these routes outside their own checks. The message of
+ * the body parser quotes the body, which may hold a password, so none but the
+ * fixed messages of the API's own errors goes on to the answer.
+ */
+export const hideErrors: express.ErrorRequestHandler = (err, req, res, next) => {
+  if (err instanceof HttpError) return next(err);
+  // The errors of the body parsers have a type, such as "entity.parse.failed"
+  if (typeof err?.type === "string") {
+    return next(new UnprocessableEntityError("Malformed body"));
+  }
+  console.error(err);
+  return next(new InternalServerError("Internal error"));
 };
 
 /** The one address in a body. */

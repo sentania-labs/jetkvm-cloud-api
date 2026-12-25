@@ -177,6 +177,8 @@ if (PAIRING) {
   app.post("/devices/pairings/probe", authenticated, Pairings.probeLimit, Pairings.Probe);
   app.post("/devices/pairings", authenticated, Pairings.pairLimit, Pairings.Start);
   app.post("/devices/pairings/complete", authenticated, Pairings.pairLimit, Pairings.Complete);
+  // Also gets the errors of the body parsers above for these paths
+  app.use("/devices/pairings", Pairings.hideErrors);
 }
 app.get("/devices/:id", authenticated, Devices.Retrieve);
 app.post("/devices/token", Devices.Token);
