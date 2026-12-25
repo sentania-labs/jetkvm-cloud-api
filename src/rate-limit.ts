@@ -14,19 +14,22 @@ export const clientAddress = (req: Request): string => {
   return address || req.socket?.remoteAddress || "unknown";
 };
 
-// The most keys one limiter tracks; past it, new keys are refused until windows end
+// The most keys one limiter tracks; past it, new keys are refused until windows
+// end, or the oldest window is forgotten
 const MAX_KEYS = 10_000;
 
 /**
  * A fixed-window limit of `max` requests per `windowMs` for each key. Counts
  * live in this process's memory, so with several instances each one enforces
  * the limit on its own. A request counts as one, or as `cost` says.
+ * `whenFull` is for windows too long to refuse every new key until one ends.
  */
 export const rateLimit = (options: {
   windowMs: number;
   max: number;
   key: (req: Request) => string;
   cost?: (req: Request) => number;
+  whenFull?: "refuse" | "forget-oldest";
 }) => {
   const windows = new Map<string, { count: number; resetAt: number }>();
   let lastSweep = 0;
@@ -45,12 +48,18 @@ export const rateLimit = (options: {
           lastSweep = now;
           for (const [k, w] of windows) if (w.resetAt <= now) windows.delete(k);
         }
+        if (windows.size >= MAX_KEYS && options.whenFull === "forget-oldest") {
+          const [oldest] = windows.keys();
+          windows.delete(oldest);
+        }
         if (windows.size >= MAX_KEYS) {
           res.set?.("Retry-After", String(Math.ceil(options.windowMs / 1000)));
           throw new TooManyRequestsError("Too many requests");
         }
       }
       window = { count: 0, resetAt: now + options.windowMs };
+      // Deleted first, so the map stays in the order the windows started
+      windows.delete(key);
       windows.set(key, window);
     }
 

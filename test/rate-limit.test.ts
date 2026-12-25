@@ -81,4 +81,30 @@ describe("rateLimit", () => {
     fill(0, 100);
     expect(next).toHaveBeenCalledTimes(10_000 + 1 + 1 + 100);
   });
+
+  it("forgets the window that started first when it is full, if told to", () => {
+    const next = vi.fn();
+    const wide = rateLimit({
+      windowMs: 1000,
+      max: 1,
+      key: req => clientAddress(req),
+      whenFull: "forget-oldest",
+    });
+    const ask = (key: string) => wide(request(key), response(), next);
+
+    ask("key-0");
+    vi.advanceTimersByTime(600);
+    for (let n = 1; n < 10_000; n++) ask(`key-${n}`);
+    // key-0 starts a window again, so key-1 is now the oldest
+    vi.advanceTimersByTime(500);
+    ask("key-0");
+
+    expect(() => ask("key-new")).not.toThrow();
+
+    // The others are still counted, and key-1 starts over
+    for (const key of ["key-0", "key-2", "key-9999", "key-new"]) {
+      expect(() => ask(key), key).toThrow(TooManyRequestsError);
+    }
+    expect(() => ask("key-1")).not.toThrow();
+  });
 });
