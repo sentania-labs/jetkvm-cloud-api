@@ -170,7 +170,7 @@ const askPort = async (
     await send(address, port, "status", CALL_TIMEOUT_MS, signal),
     statusAnswer,
   );
-  const left = until - Date.now();
+  const left = until - performance.now();
   if (!status || left <= 0) return undefined;
   const answer = await send(address, port, "pairing", left, signal);
   if (typeof answer === "string") return undefined;
@@ -188,14 +188,15 @@ export const findKvm = async (
   address: string,
   signal: AbortSignal,
 ): Promise<Kvm | undefined> => {
-  const until = Date.now() + CALL_TIMEOUT_MS;
+  // Not the wall clock, which can be set back meanwhile
+  const until = performance.now() + CALL_TIMEOUT_MS;
   const found = (
     await Promise.all(PAIRING!.ports.map(port => askPort(address, port, until, signal)))
   ).filter((kvm): kvm is Kvm => kvm !== undefined);
   const rank = (kvm: Kvm) => (kvm.pairing ? 2 : 0) + (kvm.port === 443 ? 1 : 0);
   const [best] = found.sort((a, b) => rank(b) - rank(a));
   if (!best) {
-    const left = Math.max(0, until - Date.now());
+    const left = Math.max(0, until - performance.now());
     // Rejects when the signal aborts: nobody is left to hide the time from
     await sleep(left, undefined, { signal }).catch(() => {});
   }

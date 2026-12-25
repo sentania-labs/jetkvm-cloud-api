@@ -307,6 +307,27 @@ describe("probe", () => {
     expect(Date.now() - closed).toBeGreaterThanOrEqual(2990);
   });
 
+  it("keeps its deadline when the clock is set back", { timeout: 10_000 }, async () => {
+    const { address } = await kvmAt({
+      on: {
+        "/device/status": (_req, res) => {
+          const now = Date.now.bind(Date);
+          vi.spyOn(Date, "now").mockImplementation(() => now() - 60_000);
+          res.end('{"isSetup":true}');
+        },
+        "/cloud/pairing": () => {},
+      },
+    });
+    const started = performance.now();
+    try {
+      const [found] = await (await probe([address], await newUser())).json();
+      expect(found.reason).toBe("unreachable");
+    } finally {
+      vi.mocked(Date.now).mockRestore();
+    }
+    expect(performance.now() - started).toBeLessThan(5000);
+  });
+
   it("passes on the fields it knows and nothing else of an answer", async () => {
     const { address } = await kvmAt({
       on: {
