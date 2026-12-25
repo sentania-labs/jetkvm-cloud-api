@@ -20,6 +20,8 @@ export type PairingSettings = {
 // What a KVM takes: see the extra CA settings of the firmware
 const MAX_CA_FILE_BYTES = 128 * 1024;
 const MAX_CA_CERTIFICATES = 16;
+// Every port is one more connection for each address
+export const MAX_PORTS = 4;
 
 const publicUrl = (name: string, value: string | undefined) => {
   let url: URL | undefined;
@@ -113,6 +115,9 @@ export const pairingSettings = (env = process.env): PairingSettings | null => {
     return port;
   });
   if (ports.length === 0) throw new Error("ENROLLMENT_ADDRESS_PORTS has no port in it");
+  if (new Set(ports).size > MAX_PORTS) {
+    throw new Error(`ENROLLMENT_ADDRESS_PORTS must have at most ${MAX_PORTS} ports`);
+  }
 
   return {
     allow,

@@ -136,6 +136,7 @@ describe("pairingSettings", () => {
     ],
     ["port 0", { ENROLLMENT_ADDRESS_PORTS: "0" }, "ENROLLMENT_ADDRESS_PORTS"],
     ["port 65536", { ENROLLMENT_ADDRESS_PORTS: "80,65536" }, "ENROLLMENT_ADDRESS_PORTS"],
+    ["five ports", { ENROLLMENT_ADDRESS_PORTS: "80,443,81,82,83" }, "at most 4 ports"],
     ["no port", { ENROLLMENT_ADDRESS_PORTS: "," }, "ENROLLMENT_ADDRESS_PORTS"],
     ["no API URL", { ENROLLMENT_PUBLIC_API_URL: undefined }, "ENROLLMENT_PUBLIC_API_URL"],
     [

@@ -36,6 +36,8 @@ const MAX_CODE_LENGTH = 16;
 const MAX_PASSWORD_LENGTH = 256;
 
 const MAX_CALLS = 8;
+// The ports of an address are tried together
+const MAX_CONNECTIONS = 16;
 const MAX_PAIRS_PER_USER = 4;
 
 const userOf = (req: express.Request) => jose.decodeJwt(req.session?.id_token).sub;
@@ -184,8 +186,14 @@ export const fairSlots = (max: number) => {
 
 // For the whole process, whoever asks. Pairing has its own, so that nobody's
 // probe of a large range keeps others from pairing.
-const probeSlot = fairSlots(MAX_CALLS);
-const pairSlot = fairSlots(MAX_CALLS);
+// Each opens at most MAX_CONNECTIONS, so both together twice that: with more
+// than two ports, fewer addresses are called at a time.
+const addressesAtOnce = Math.min(
+  MAX_CALLS,
+  Math.floor(MAX_CONNECTIONS / (PAIRING?.ports.length ?? 1)),
+);
+const probeSlot = fairSlots(addressesAtOnce);
+const pairSlot = fairSlots(addressesAtOnce);
 
 /**
  * What each user has running. The rate limits count a call when it starts; a
