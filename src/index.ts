@@ -8,6 +8,7 @@ import "./env";
 
 import * as Devices from "./devices";
 import * as Enrollments from "./enrollments";
+import * as Pairings from "./pairings";
 import * as OIDC from "./oidc";
 import * as Webrtc from "./webrtc";
 import * as Releases from "./releases";
@@ -20,6 +21,7 @@ import { baseUrl, bucketName, r2Configured, s3Client } from "./s3";
 import { createReleaseSyncRunner, scheduleReleaseSync } from "./release-sync";
 import { initializeWebRTCSignaling } from "./webrtc-signaling";
 import { cloudUi } from "./ui";
+import { PAIRING } from "./pairing-config";
 
 declare global {
   namespace NodeJS {
@@ -60,6 +62,14 @@ declare global {
       RELEASE_SYNC_TOKEN?: string;
       ENROLLMENT_PENDING_LIST?: string;
       ENROLLMENT_TTL_SECONDS?: string;
+
+      // Enrollment by address. See src/pairing-config.ts and the README.
+      ENROLLMENT_BY_ADDRESS?: string;
+      ENROLLMENT_ADDRESS_ALLOW?: string;
+      ENROLLMENT_ADDRESS_PORTS?: string;
+      ENROLLMENT_PUBLIC_API_URL?: string;
+      ENROLLMENT_PUBLIC_APP_URL?: string;
+      ENROLLMENT_CA_FILE?: string;
     }
   }
 }
@@ -163,6 +173,11 @@ app.get("/devices/enrollments/lookup", authenticated, Enrollments.userLimit, Enr
 app.get("/devices/enrollments/screen", authenticated, Enrollments.userLimit, Enrollments.Screen);
 app.get("/devices/enrollments/settings", authenticated, Enrollments.Settings);
 app.get("/devices/enrollments", authenticated, Enrollments.List);
+if (PAIRING) {
+  app.post("/devices/pairings/probe", authenticated, Pairings.probeLimit, Pairings.Probe);
+  app.post("/devices/pairings", authenticated, Pairings.pairLimit, Pairings.Start);
+  app.post("/devices/pairings/complete", authenticated, Pairings.pairLimit, Pairings.Complete);
+}
 app.get("/devices/:id", authenticated, Devices.Retrieve);
 app.post("/devices/token", Devices.Token);
 app.put("/devices/:id", authenticated, Devices.Update);

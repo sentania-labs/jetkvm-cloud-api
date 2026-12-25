@@ -20,12 +20,13 @@ const MAX_KEYS = 10_000;
 /**
  * A fixed-window limit of `max` requests per `windowMs` for each key. Counts
  * live in this process's memory, so with several instances each one enforces
- * the limit on its own.
+ * the limit on its own. A request counts as one, or as `cost` says.
  */
 export const rateLimit = (options: {
   windowMs: number;
   max: number;
   key: (req: Request) => string;
+  cost?: (req: Request) => number;
 }) => {
   const windows = new Map<string, { count: number; resetAt: number }>();
   let lastSweep = 0;
@@ -34,6 +35,7 @@ export const rateLimit = (options: {
     const now = Date.now();
 
     const key = options.key(req);
+    const cost = options.cost?.(req) ?? 1;
     let window = windows.get(key);
     if (!window || window.resetAt <= now) {
       if (!window && windows.size >= MAX_KEYS) {
@@ -52,7 +54,8 @@ export const rateLimit = (options: {
       windows.set(key, window);
     }
 
-    if (++window.count > options.max) {
+    window.count += cost;
+    if (window.count > options.max) {
       res.set?.("Retry-After", String(Math.ceil((window.resetAt - now) / 1000)));
       throw new TooManyRequestsError("Too many requests");
     }

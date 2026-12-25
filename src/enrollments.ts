@@ -11,6 +11,7 @@ import {
   UnprocessableEntityError,
 } from "./errors";
 import { oidcProvider } from "./oidc-config";
+import { PAIRING } from "./pairing-config";
 import { clientAddress, rateLimit } from "./rate-limit";
 
 /**
@@ -388,18 +389,50 @@ export const Cancel = async (req: express.Request, res: express.Response) => {
   return res.status(204).send();
 };
 
-export const Claim = async (req: express.Request, res: express.Response) => {
-  const { sub } = jose.decodeJwt(req.session?.id_token);
-  if (!sub) throw new UnauthorizedError("Missing sub in token");
-
-  const { userCode, name } = (req.body ?? {}) as Record<string, unknown>;
-  const code = normalizeUserCode(userCode);
+/** The name in a body for a claimed device, or undefined. */
+export const deviceName = (name: unknown) => {
   if (name !== undefined && (typeof name !== "string" || name.length > MAX_NAME_LENGTH)) {
     throw new UnprocessableEntityError("Invalid name in body");
   }
+  return name;
+};
 
+export const claimingUser = async (sub: string | undefined) => {
+  if (!sub) throw new UnauthorizedError("Missing sub in token");
   const user = await prisma.user.findUnique({ where: { googleId: sub } });
   if (!user) throw new UnauthorizedError("Unknown user");
+  return user;
+};
+
+/**
+ * The time that "createdAt" of an enrollment made from now on is not before,
+ * from the clock and in the precision and time zone the column gets.
+ */
+export const enrollmentClock = async () => {
+  const [{ now }] = await prisma.$queryRaw<{ now: string }[]>`
+    SELECT CURRENT_TIMESTAMP::timestamp(3)::text AS now`;
+  return now;
+};
+
+/**
+ * Claims the enrollment a code stands for. With `made`, only one of that
+ * device that was asked for since then: the code of any other is not found.
+ */
+export const claimEnrollment = async (
+  sub: string | undefined,
+  userCode: unknown,
+  nameInput: unknown,
+  made?: { deviceId: string; since: string },
+) => {
+  if (!sub) throw new UnauthorizedError("Missing sub in token");
+
+  const code = normalizeUserCode(userCode);
+  const name = deviceName(nameInput);
+  const user = await claimingUser(sub);
+  const claimable = made
+    ? Prisma.sql`"userCode" = ${code} AND "deviceId" = ${made.deviceId}
+        AND "createdAt" >= ${made.since}::timestamp(3)`
+    : Prisma.sql`"userCode" = ${code}`;
 
   await deleteExpired();
   if (!code) throw new NotFoundError("Enrollment not found");
@@ -411,13 +444,13 @@ export const Claim = async (req: express.Request, res: express.Response) => {
       // claim that wins removes the device's other enrollments, and two claims
       // of two of its codes would otherwise wait for each other's row
       const [found] = await tx.$queryRaw<{ deviceId: string }[]>`
-        SELECT "deviceId" FROM "DeviceEnrollment" WHERE "userCode" = ${code}`;
+        SELECT "deviceId" FROM "DeviceEnrollment" WHERE ${claimable}`;
       if (!found) return null;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${found.deviceId}, 0))`;
 
       // Of two claims of one code, the second waits on the row here and then
       // finds what the first did. A code that expires meanwhile is not found.
-      const enrollment = await lockLive(tx, Prisma.sql`"userCode" = ${code}`);
+      const enrollment = await lockLive(tx, claimable);
       if (!enrollment) return null;
 
       if (enrollment.status === "approved") {
@@ -473,7 +506,13 @@ export const Claim = async (req: express.Request, res: express.Response) => {
   if (!claimed) throw new NotFoundError("Enrollment not found");
   if (claimed === "adopted") throw new ConflictError("Device already adopted");
 
-  return res.json(claimed);
+  return claimed;
+};
+
+export const Claim = async (req: express.Request, res: express.Response) => {
+  const { sub } = jose.decodeJwt(req.session?.id_token);
+  const { userCode, name } = (req.body ?? {}) as Record<string, unknown>;
+  return res.json(await claimEnrollment(sub, userCode, name));
 };
 
 export const Reject = async (req: express.Request, res: express.Response) => {
@@ -558,7 +597,11 @@ export const Screen = async (req: express.Request, res: express.Response) => {
 const pendingListEnabled = () => process.env.ENROLLMENT_PENDING_LIST === "true";
 
 export const Settings = async (req: express.Request, res: express.Response) => {
-  return res.json({ pendingList: pendingListEnabled() });
+  return res.json({
+    pendingList: pendingListEnabled(),
+    // Absent when off, so the answer is then what it was without the feature
+    ...(PAIRING && { byAddress: true }),
+  });
 };
 
 export const List = async (req: express.Request, res: express.Response) => {

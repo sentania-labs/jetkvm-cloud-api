@@ -86,7 +86,7 @@ A device with no browser can ask to be enrolled. It shows a short user code, a s
 | `POST /devices/enrollments/reject` | session | Body `{ userCode }`. Answers `204`; `404` as for claim. |
 | `GET /devices/enrollments/lookup?userCode=` | session | What a pending code stands for, `{ deviceId, createdAt, expiresAt, hasScreen }`, without claiming it. `404` as for claim, and when the device has been adopted meanwhile. |
 | `GET /devices/enrollments/screen?userCode=` | session | The screen image of a pending code, as `image/jpeg`. `404` as for lookup, and when the enrollment has no image. |
-| `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`. |
+| `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`, and `byAddress: true` with it when [enrollment by address](#enrollment-by-address) is on. |
 | `GET /devices/enrollments` | session | The pending enrollments, `{ deviceId, userCode, createdAt, expiresAt, hasScreen }` each. `404` unless `ENROLLMENT_PENDING_LIST=true`. |
 
 Enrollments expire after 15 minutes by default (an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). A device that gives up tells the cloud with cancel, so its code stops answering lookup, screen, claim and the pending list at once, not only when it expires; its other enrollments, made with other secrets, stay. Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim, reject, lookup and screen together per user, with `429`. Poll and cancel each allow 60 requests a minute per client address, counted apart, so the polls of the devices behind one address do not keep one of them from cancelling. A client address can ask for an enrollment 10 times a minute and 100 times per enrollment lifetime (15 minutes by default), so one address cannot fill the 10000 live enrollments on its own.
@@ -99,6 +99,36 @@ Enrollments expire after 15 minutes by default (an approved or rejected one is k
 A device may send `screen`, a still image of the screen of the computer it is plugged into, so the user can tell which device a code belongs to before claiming it. It must be standard base64 of a JPEG of at most 64 KiB, or the request is refused with `422`. The image is stored with the enrollment, served only while the code is pending and the device is not adopted, dropped when the code is claimed or rejected, and deleted with the enrollment; a claim deletes the device's other enrollments, so their images go with them. A request body that cannot be parsed is not written to the log, with or without an image in it. Repeating a request with the same secret hash keeps the image of the first. The largest image fits the 100 kB that the JSON body parser takes, and a larger body is refused by the parser before the image is looked at. If every one of the 10000 live enrollments carries an image, they take up to 640 MiB in the database. The count is read before the new row is written, so requests that arrive at the same moment can pass 10000 by as many as are in flight, and no further. The image comes from a device nobody has vouched for yet, so it is served with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Content-Disposition: inline`; a web app on another origin has to fetch it with credentials, since an `<img>` pointing at the API is refused by the `Cross-Origin-Resource-Policy` the API sends.
 
 `ENROLLMENT_PENDING_LIST` is off by default. When it is on, every signed-in user can see the device id, the code and, through the code, the screen image of every pending enrollment, so turn it on only where every user is trusted, such as a self-hosted install.
+
+### Enrollment by address
+
+A signed-in user can also add a JetKVM from the web app by its IP address. The cloud calls the device on its own web port and passes on a proof that the user may adopt it: the code that the device then shows, or its local password. The device checks the proof, asks this cloud to be enrolled as above, and the cloud claims that enrollment for the user. The device's credential still only travels from the device's own poll. This needs firmware that has the pairing routes, and a cloud that can reach the devices.
+
+It is off by default, and the routes below then do not exist. With it on, every signed-in user can make this server send requests inside the allow list, so keep the list to the networks that hold your devices.
+
+| Setting | |
+| --- | --- |
+| `ENROLLMENT_BY_ADDRESS` | `true` turns it on. |
+| `ENROLLMENT_ADDRESS_ALLOW` | Required. The CIDRs the server may call, separated by commas, such as `192.0.2.0/24`. |
+| `ENROLLMENT_ADDRESS_PORTS` | The ports it may call, `80,443` by default. It speaks TLS on 443 and plain HTTP on every other port. |
+| `ENROLLMENT_PUBLIC_API_URL`, `ENROLLMENT_PUBLIC_APP_URL` | Required. The `https://` addresses of this cloud that a device is told to use. |
+| `ENROLLMENT_CA_FILE` | A PEM file with up to 16 CA certificates that a device needs to verify these addresses. It is sent to the devices, so the server does not start if it holds anything else, such as a private key. |
+
+The API does not start if one of these is missing or malformed.
+
+| Route (session) | |
+| --- | --- |
+| `POST /devices/pairings/probe` | Body `{ addresses }`, a list of addresses, ranges such as `192.0.2.1-192.0.2.9` and CIDRs, 256 addresses at most. Answers `[{ address, reachable, supported, authMode, adopted, pending, isSetup, reason? }]`, with `null` for what is not known. `reason` says why the device cannot be paired: `adopted`, `pending`, `unreachable`, `unsupported` or `not_allowed`. |
+| `POST /devices/pairings` | Body `{ address }`. Answers `201 { pairingId, mode: "code", expiresAt }` when the device now shows a code, or `200 { mode: "password" }` when it has a local password; nothing was started then. |
+| `POST /devices/pairings/complete` | Body `{ address, pairingId, code, setLocalPassword?, name? }` or `{ address, password, name? }`. Answers `{ deviceId, name }`. `setLocalPassword` is for a device that was never set up. |
+
+Errors of these routes have an `error` next to `name` and `message`: `403` `not_allowed` or `wrong_proof`; `409` `adopted`, `pending` or `unsupported`; `422` `invalid` when the device did not accept the request; `429` `rate_limited` by the device or `busy`; `502` `unreachable`, `cloud_unreachable`, `cloud_tls` or `claim_failed`; `504` `timeout`, with `retryable: true`. A malformed body gets `422`, and a limit of this server `429`, without `error`.
+
+- Addresses are literal IPs in their canonical spelling only. Loopback, link-local, multicast, cloud metadata and the server's own addresses are refused even inside the allow list. The server cannot know the address of a proxy or container host in front of it, so leave those out of the list.
+- No redirect is followed. What does not answer like a JetKVM is `unreachable`, after the same 3 seconds, whatever the cause. A complete call waits up to 20 seconds, because the device first makes its own request to this cloud; a reverse proxy in front of the API must allow that.
+- 8 addresses are probed at a time, for all users together, so 256 addresses with nothing on them take about 96 seconds. A web app should send a large range in parts. 8 pairing calls run at a time as well.
+- For each user: one probe and 4 pairing calls at a time, 1024 probed addresses and 300 pairing calls a minute, and 10 pairing calls a minute for one address. The limits are per process. Each device's own request for an enrollment counts toward the limit of its client address, so set `REAL_IP_HEADER` if devices reach the API through a proxy, or no more than 10 can be paired a minute.
+- A device's certificate cannot be verified, since it signs its own, and without TLS on the device the code or the password crosses the network as it does for a local login. Passwords are not stored or logged.
 
 ## Self-Hosting
 
