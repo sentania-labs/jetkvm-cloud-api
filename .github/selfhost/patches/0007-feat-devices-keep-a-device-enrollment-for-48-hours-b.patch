@@ -1,0 +1,1444 @@
+From 9b925de6feb443a7e26923b7ee92e1c9dc38d7d7 Mon Sep 17 00:00:00 2001
+From: overlay-build <overlay-build@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:30:00 -0600
+Subject: [PATCH] feat(devices): keep a device enrollment for 48 hours by
+ default
+
+A device that asks for an enrollment is often approved much later: it is
+racked, shows its code, and an admin claims the code when they get to it.
+The lifetime of an enrollment was 15 minutes by default and one day at most.
+It is now 48 hours by default and 7 days at most (ENROLLMENT_TTL_SECONDS, 60
+to 604800). An enrollment made by address keeps 15 minutes, or the setting
+if that is shorter, also after its claim.
+
+Codes that live for days need other limits than codes that live minutes:
+
+- An account can send 100 wrong codes in any 24 hours to claim, reject,
+  lookup and screen together; a code that exists does not count. The count
+  is kept in memory, per process.
+- A client address can have 1000 live enrollments at a time, counted in the
+  database (a keyed hash of the address is stored with the row; a migration
+  adds the column and its index). The window limiter for creates per
+  lifetime is gone; 10 creates a minute per address stay.
+- A client address can poll 7500 times a minute (was 60), which is 500
+  devices behind one address polling every 5 seconds.
+- A device may still have 3 pending enrollments. The refusal of a fourth now
+  says so with `error: "too_many_pending"`, and the server logs a warning
+  once per device id and hour.
+
+The cleanup of expired rows and the count of live rows compare with
+statement_timestamp(), so Postgres can use the index on the expiry. A poll
+for an expired enrollment answers 404 before the login provider is needed.
+---
+ .env.example                                  |   2 +-
+ README.md                                     |  27 +-
+ e2e/enrollments.test.ts                       |  36 +-
+ .../migration.sql                             |   5 +
+ prisma/schema.prisma                          |   3 +
+ src/enrollments.ts                            | 197 +++++--
+ src/errors.ts                                 |   2 +
+ src/index.ts                                  |   1 +
+ src/miss-limit.ts                             |  54 ++
+ test/enrollment-routes.test.ts                |  35 +-
+ test/enrollments.test.ts                      | 558 ++++++++++++++++--
+ test/miss-limit.test.ts                       |  59 ++
+ 12 files changed, 880 insertions(+), 99 deletions(-)
+ create mode 100644 prisma/migrations/20261225120000_add_enrollment_client_hash/migration.sql
+ create mode 100644 src/miss-limit.ts
+ create mode 100644 test/miss-limit.test.ts
+
+diff --git a/.env.example b/.env.example
+index 1ee6aee..8197e1a 100644
+--- a/.env.example
++++ b/.env.example
+@@ -62,7 +62,7 @@ RELEASE_SYNC_TOKEN=
+ # Only for deployments where all users are trusted. Off unless set to "true".
+ ENROLLMENT_PENDING_LIST=
+ 
+-# How long a device enrollment lives, in seconds (60 to 86400). Leave empty for the default, 900.
++# How long a device enrollment lives, in seconds (60 to 604800, 7 days). Leave empty for the default, 172800 (48 hours).
+ ENROLLMENT_TTL_SECONDS=
+ 
+ # Let signed-in users add a JetKVM by its IP address: this server then calls that
+diff --git a/README.md b/README.md
+index 57bf1d0..fbe3348 100644
+--- a/README.md
++++ b/README.md
+@@ -79,7 +79,7 @@ A device with no browser can ask to be enrolled. It shows a short user code, a s
+ 
+ | Route | Auth | |
+ | --- | --- | --- |
+-| `POST /devices/enrollments` | none | Body `{ deviceId, secretHash, screen?, pairingNonce? }`, the hash being the hex SHA-256 of the device's secret and `screen` a base64 JPEG of at most 64 KiB; for `pairingNonce` see [enrollment by address](#enrollment-by-address). Answers `201 { userCode, expiresAt, interval }`; `409` if the device exists, `422` for a malformed body, `429` past 3 pending enrollments for the device or 10000 live enrollments in all. |
++| `POST /devices/enrollments` | none | Body `{ deviceId, secretHash, screen?, pairingNonce? }`, the hash being the hex SHA-256 of the device's secret and `screen` a base64 JPEG of at most 64 KiB; for `pairingNonce` see [enrollment by address](#enrollment-by-address). Answers `201 { userCode, expiresAt, interval }`; `409` if the device exists, `422` for a malformed body, `429` past 3 pending enrollments for the device, with `error: "too_many_pending"` in the answer, 1000 live enrollments for the client address or 10000 in all. |
+ | `POST /devices/enrollments/poll` | none | Body `{ deviceId, secret }`. Answers `{ status: "pending" }`, then `{ status: "approved", secretToken, googleClientId, oidcIssuer, googleIdentity }` or `{ status: "rejected" }`. `googleClientId` and `oidcIssuer` are those of the cloud's login provider, as `POST /devices/token` answers them, and `googleIdentity` is `<googleClientId>:<googleId of the claiming user>`, the device's owner identity. The provider is discovered before the token is created, so an unreachable provider answers an error and loses nothing. The token is created on the first approved poll, and every later poll with the secret gets the same answer until the enrollment expires, so a device that lost the response can ask again. `404` for an unknown or expired enrollment or a wrong secret. |
+ | `POST /devices/enrollments/cancel` | none | Body `{ deviceId, secret }`, as for poll. The device withdraws its enrollment: a pending or rejected one is deleted, with its screen image, and the answer is `204`. `409` if it is already approved, and the device should poll to collect its token; `404` as for poll; `422` for a malformed body. |
+ | `POST /devices/enrollments/claim` | session | Body `{ userCode, name? }`. Adds the device to the caller's account, removes the device's other enrollments and answers `{ deviceId, name }`; the same user repeating the claim gets the same answer. `404` for an unknown or expired code, or one another user already claimed; `409` if the device is adopted. |
+@@ -89,17 +89,34 @@ A device with no browser can ask to be enrolled. It shows a short user code, a s
+ | `GET /devices/enrollments/settings` | session | Answers `{ pendingList }`, and `byAddress: true` with it when [enrollment by address](#enrollment-by-address) is on. |
+ | `GET /devices/enrollments` | session | The pending enrollments, `{ deviceId, userCode, createdAt, expiresAt, hasScreen }` each. `404` unless `ENROLLMENT_PENDING_LIST=true`. |
+ 
+-Enrollments expire after 15 minutes by default (an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). A device that gives up tells the cloud with cancel, so its code stops answering lookup, screen, claim and the pending list at once, not only when it expires; its other enrollments, made with other secrets, stay. Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim, reject, lookup and screen together per user, with `429`. Poll and cancel each allow 60 requests a minute per client address, counted apart, so the polls of the devices behind one address do not keep one of them from cancelling. A client address can ask for an enrollment 10 times a minute and 100 times per enrollment lifetime (15 minutes by default), so one address cannot fill the 10000 live enrollments on its own.
++Enrollments expire after 48 hours by default (one made [by address](#enrollment-by-address) after 15 minutes at most; an approved or rejected one is kept for as long again from the claim or the rejection, so the device can collect the answer, and both are removed with the device when it is deleted). A device that gives up tells the cloud with cancel, so its code stops answering lookup, screen, claim and the pending list at once, not only when it expires; its other enrollments, made with other secrets, stay. Codes are not case-sensitive and the dash is optional. Requests are limited per client address, and claim, reject, lookup and screen together per user, with `429`. Per client address, poll allows 7500 requests a minute, enough for 500 devices that each poll every 5 seconds, and cancel 60; they are counted apart, so the polls of the devices behind one address do not keep one of them from cancelling. A client address can ask for an enrollment 10 times a minute and have 1000 live ones, pending or decided, so one address cannot fill the 10000 live enrollments on its own. The 1000 are counted in the database, by a hash of the address that is keyed with `COOKIE_SECRET` and deleted with the enrollment, so a restart or a second instance does not change them.
++
++The limit on polls is high because every device behind one address shares it: 500 devices that were just installed ask 6000 times a minute, and the rest is room for polls that bunch up. A poll with an unknown device id or a wrong secret counts too, and costs the database one lookup by an index.
++
++Codes live for days, so there is a second limit for guesses: an account can send 100 wrong codes in any 24 hours to claim, reject, lookup and screen together. After that these four answer `429` with `Retry-After` for every code, right or wrong, until the oldest wrong one is a day old. A code that is pending does not count, so claiming many devices is not slowed down; one that has expired or that another user claimed does.
+ 
+ - The address is the one named by `REAL_IP_HEADER`, as for the device WebSocket. Behind a reverse proxy, set it to a header the proxy sets itself and overwrites on every request; without it every client shares the proxy's address and one budget, and a header the client can set makes the limit meaningless.
+-- The limits are per process. The counts are kept in memory (up to 10000 keys per limiter), so with several instances each one limits on its own, and a restart clears them.
++- The limits are per process. The counts are kept in memory (up to 10000 keys per limiter, 100000 accounts for wrong codes; past that, new ones are refused), so with several instances each one limits on its own, and a restart clears them.
+ 
+-`ENROLLMENT_TTL_SECONDS` sets that lifetime: how long a code can be claimed, and how long the device then has to collect its credential or learn that it was rejected. It takes a whole number of seconds from 60 to 86400 (24 hours) and defaults to 900; unset or empty means the default, and with any other value the API does not start. `expiresAt` in the answers follows it, and so does the window of the 100 requests per client address.
++`ENROLLMENT_TTL_SECONDS` sets that lifetime: how long a code can be claimed, and how long the device then has to collect its credential or learn that it was rejected. It takes a whole number of seconds from 60 to 604800 (7 days) and defaults to 172800 (48 hours); unset or empty means the default, and with any other value the API does not start. `expiresAt` in the answers follows it. A longer lifetime also keeps the screen images of unclaimed enrollments, and a place among the 10000, for longer.
+ 
+ A device may send `screen`, a still image of the screen of the computer it is plugged into, so the user can tell which device a code belongs to before claiming it. It must be standard base64 of a JPEG of at most 64 KiB, or the request is refused with `422`. The image is stored with the enrollment, served only while the code is pending and the device is not adopted, dropped when the code is claimed or rejected, and deleted with the enrollment; a claim deletes the device's other enrollments, so their images go with them. A request body that cannot be parsed is not written to the log, with or without an image in it. Repeating a request with the same secret hash keeps the image of the first. The largest image fits the 100 kB that the JSON body parser takes, and a larger body is refused by the parser before the image is looked at. If every one of the 10000 live enrollments carries an image, they take up to 640 MiB in the database. The count is read before the new row is written, so requests that arrive at the same moment can pass 10000 by as many as are in flight, and no further. The image comes from a device nobody has vouched for yet, so it is served with `Cache-Control: no-store`, `X-Content-Type-Options: nosniff` and `Content-Disposition: inline`; a web app on another origin has to fetch it with credentials, since an `<img>` pointing at the API is refused by the `Cross-Origin-Resource-Policy` the API sends.
+ 
+ `ENROLLMENT_PENDING_LIST` is off by default. When it is on, every signed-in user can see the device id, the code and, through the code, the screen image of every pending enrollment, so turn it on only where every user is trusted, such as a self-hosted install.
+ 
++#### When a device is refused for its pending enrollments
++
++A device may have 3 pending enrollments. One that was lost without being cancelled, or that somebody else asked for with that device id, counts until it expires, which is days with the default lifetime. The next request then gets `429` with `error: "too_many_pending"`, and the log has a warning, `Refused an enrollment: device "<device id>" already has 3 pending`, once an hour for each device. An older one is not replaced on its own, because then anyone who knows a device id could remove the enrollment that waits for its user.
++
++To clear it, either:
++
++- reject the codes of that device from the pending list. Only `ENROLLMENT_PENDING_LIST=true` makes this possible from the web app: without the list nobody can see a code that the device no longer shows. Compare the code on the device first, so that you keep the right one.
++- or delete the rows in the database. The device then has to ask again:
++
++  ```sql
++  DELETE FROM "DeviceEnrollment" WHERE "deviceId" = '<device id>' AND "status" = 'pending';
++  ```
++
+ ### Enrollment by address
+ 
+ A signed-in user can also add a JetKVM from the web app by its IP address. The cloud calls the device on its own web port and passes on a proof that the user may adopt it: the code that the device then shows, or its local password. The device checks the proof, asks this cloud to be enrolled as above, and the cloud claims that enrollment for the user. The device's credential still only travels from the device's own poll. This needs firmware that has the pairing routes, and a cloud that can reach the devices.
+@@ -124,7 +141,7 @@ The API does not start if one of these is missing or malformed.
+ 
+ Errors of these routes have an `error` next to `name` and `message`: `403` `not_allowed` or `wrong_proof`; `409` `adopted`, `pending` or `unsupported`; `422` `invalid` when the device did not accept the request; `429` `rate_limited` by the device or `busy`; `502` `unreachable`, `cloud_unreachable`, `cloud_tls` or `claim_failed`; `504` `timeout`, with `retryable: true`. A malformed body gets `422`, and a limit of this server `429`, without `error`.
+ 
+-- Each complete call sends the device a random `pairingNonce`, 64 lower-case hex characters, which the device repeats in its own `POST /devices/enrollments`. The call claims only the enrollment that carries its nonce, and only if the device id and the code the device answered match it. Such an enrollment cannot be found, claimed or rejected with its code, nor is it in the pending list, and a call cannot claim an enrollment without the nonce. The cloud stores a hash of the nonce and no route returns it.
++- Each complete call sends the device a random `pairingNonce`, 64 lower-case hex characters, which the device repeats in its own `POST /devices/enrollments`. The call claims only the enrollment that carries its nonce, and only if the device id and the code the device answered match it. Such an enrollment cannot be found, claimed or rejected with its code, nor is it in the pending list, and a call cannot claim an enrollment without the nonce. It lives 15 minutes, or `ENROLLMENT_TTL_SECONDS` if that is shorter, before the claim and again after it, and a client address can ask for 100 of them in that time. They also count toward its 1000 live enrollments. The cloud stores a hash of the nonce and no route returns it.
+ - Addresses are literal IPs in their canonical spelling only. Loopback, link-local, multicast, cloud metadata and the server's own addresses are refused even inside the allow list. The server cannot know the address of a proxy or container host in front of it, so leave those out of the list.
+ - No redirect is followed. What does not answer like a JetKVM is `unreachable`, after the same 3 seconds, whatever the cause. A complete call waits up to 20 seconds, because the device first makes its own request to this cloud; a reverse proxy in front of the API must allow that.
+ - When the client goes away, the server hangs up on the device and claims nothing. A complete call that ends without a claim, for whatever reason, removes the enrollment it led to, so the user can start again. If the device asks only after that, its enrollment stays until it expires and nobody can claim it.
+diff --git a/e2e/enrollments.test.ts b/e2e/enrollments.test.ts
+index 3f977d6..2b2a9bb 100644
+--- a/e2e/enrollments.test.ts
++++ b/e2e/enrollments.test.ts
+@@ -8,7 +8,7 @@ import {
+   signIn,
+   unsignedIdToken,
+ } from "./helpers";
+-import { spawnApi } from "./support";
++import { spawnApi, startApi } from "./support";
+ 
+ // The APIs that a test starts to see them stop, should one start after all
+ const started: { server: { kill(): void } }[] = [];
+@@ -71,7 +71,26 @@ describe("device enrollment", () => {
+     expect(expiresIn).toBeLessThanOrEqual(seconds * 1000 + 1000);
+   });
+ 
+-  it.each(["59", "86401", "15m"])(
++  it("gives an enrollment 48 hours when ENROLLMENT_TTL_SECONDS is not set", async () => {
++    const own = await startApi(ownApiEnv({ ENROLLMENT_TTL_SECONDS: undefined }));
++    started.push(own);
++
++    const created = await fetch(`${own.url}/devices/enrollments`, {
++      method: "POST",
++      headers: { "content-type": "application/json" },
++      body: JSON.stringify({
++        deviceId: "e2e-enroll-default",
++        secretHash: sha256(Buffer.from("secret-default")),
++      }),
++    });
++
++    const { expiresAt } = await created.json();
++    const expiresIn = new Date(expiresAt).getTime() - Date.now();
++    expect(expiresIn).toBeGreaterThan((172_800 - 30) * 1000);
++    expect(expiresIn).toBeLessThanOrEqual(172_800 * 1000 + 1000);
++  });
++
++  it.each(["59", "604801", "15m"])(
+     "does not start with ENROLLMENT_TTL_SECONDS=%s",
+     async value => {
+       // An API of its own, with the run's settings and this lifetime
+@@ -80,7 +99,7 @@ describe("device enrollment", () => {
+ 
+       expect(await own.exited).toBe(1);
+       expect(own.output()).toContain(
+-        `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 86400, got "${value}"`,
++        `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 604800, got "${value}"`,
+       );
+     },
+   );
+@@ -303,8 +322,15 @@ describe("device enrollment", () => {
+         address,
+       );
+ 
+-    // 60 polls a minute are allowed for an address; the 61st is not
+-    for (let i = 0; i < 60; i++) expect((await poll("192.0.2.20")).status).toBe(404);
++    // 7500 polls a minute are allowed for an address, 500 devices make 6000
++    const statuses: number[] = [];
++    for (let sent = 0; sent < 7500; sent += 100) {
++      const answers = await Promise.all(
++        Array.from({ length: 100 }, () => poll("192.0.2.20")),
++      );
++      statuses.push(...answers.map(answer => answer.status));
++    }
++    expect(statuses.filter(status => status !== 404)).toEqual([]);
+     const limited = await poll("192.0.2.20");
+     expect(limited.status).toBe(429);
+     expect(limited.headers.get("retry-after")).toMatch(/^\d+$/);
+diff --git a/prisma/migrations/20261225120000_add_enrollment_client_hash/migration.sql b/prisma/migrations/20261225120000_add_enrollment_client_hash/migration.sql
+new file mode 100644
+index 0000000..d4d773d
+--- /dev/null
++++ b/prisma/migrations/20261225120000_add_enrollment_client_hash/migration.sql
+@@ -0,0 +1,5 @@
++-- AlterTable
++ALTER TABLE "DeviceEnrollment" ADD COLUMN "clientHash" TEXT;
++
++-- CreateIndex
++CREATE INDEX "DeviceEnrollment_clientHash_expiresAt_idx" ON "DeviceEnrollment"("clientHash", "expiresAt");
+diff --git a/prisma/schema.prisma b/prisma/schema.prisma
+index 9cd0b22..98d5c4f 100644
+--- a/prisma/schema.prisma
++++ b/prisma/schema.prisma
+@@ -48,9 +48,12 @@ model DeviceEnrollment {
+   screen           Bytes? // JPEG of the screen the device sees, kept while the enrollment is pending
+   // hex SHA-256 of the nonce of the pairing call that led to it; null when the device asked on its own
+   pairingNonceHash String?  @unique
++  // keyed hash of the client address that asked, to count the rows of an address
++  clientHash       String?
+ 
+   @@unique([deviceId, secretHash])
+   @@index([expiresAt])
++  @@index([clientHash, expiresAt])
+ }
+ 
+ model TurnActivity {
+diff --git a/src/enrollments.ts b/src/enrollments.ts
+index 076c10d..fc6d7e4 100644
+--- a/src/enrollments.ts
++++ b/src/enrollments.ts
+@@ -12,6 +12,7 @@ import {
+ } from "./errors";
+ import { oidcProvider } from "./oidc-config";
+ import { PAIRING } from "./pairing-config";
++import { missLimit } from "./miss-limit";
+ import { clientAddress, rateLimit } from "./rate-limit";
+ 
+ /**
+@@ -21,9 +22,10 @@ import { clientAddress, rateLimit } from "./rate-limit";
+  * the request.
+  */
+ 
+-const DEFAULT_TTL_SECONDS = 15 * 60;
++// Long, as the user who claims the code may get to it days later
++const DEFAULT_TTL_SECONDS = 48 * 60 * 60;
+ const MIN_TTL_SECONDS = 60;
+-const MAX_TTL_SECONDS = 24 * 60 * 60;
++const MAX_TTL_SECONDS = 7 * 24 * 60 * 60;
+ 
+ /**
+  * How long a pending enrollment lives, and how long an approved or rejected
+@@ -45,6 +47,9 @@ export const enrollmentTtlSeconds = (value = process.env.ENROLLMENT_TTL_SECONDS)
+ 
+ // Read once, when the module loads, so a bad value stops the API at startup
+ const ENROLLMENT_TTL_SECONDS = enrollmentTtlSeconds();
++// An enrollment that a pairing call led to is claimed by that call or by nobody,
++// so one that is left over must not hold up the device for days
++const PAIRING_TTL_SECONDS = Math.min(ENROLLMENT_TTL_SECONDS, 15 * 60);
+ const POLL_INTERVAL_SECONDS = 5;
+ const MAX_ENROLLMENTS_PER_DEVICE = 3;
+ 
+@@ -63,27 +68,28 @@ const MAX_SCREEN_BASE64_LENGTH = Math.ceil(MAX_SCREEN_BYTES / 3) * 4;
+ const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+ // All rows, pending or decided, that have not expired
+ const MAX_LIVE_ENROLLMENTS = 10_000;
+-// Requests to create an enrollment, per client address and lifetime
+-const MAX_CREATES_PER_LIFETIME = 100;
+-
+-const createPerMinute = rateLimit({
++// Of these, those that one client address asked for: room for a site with 500
++// devices behind one address, and a tenth of all
++const MAX_LIVE_PER_ADDRESS = 1000;
++const MAX_PAIRING_CREATES_PER_LIFETIME = 100;
++// 500 devices behind one address that poll every POLL_INTERVAL_SECONDS make
++// 6000 requests a minute. The rest is for polls that bunch up.
++const MAX_POLLS_PER_MINUTE = 7500;
++
++export const createLimit = rateLimit({
+   windowMs: 60_000,
+   max: 10,
+   key: req => clientAddress(req),
+ });
+-// With a long lifetime, the budget of a minute alone would let one address
+-// fill MAX_LIVE_ENROLLMENTS, and every other device would be refused
+-const createPerLifetime = rateLimit({
+-  windowMs: ENROLLMENT_TTL_SECONDS * 1000,
+-  max: MAX_CREATES_PER_LIFETIME,
++// Next to MAX_LIVE_PER_ADDRESS, for enrollments that live only this long
++const createPerPairingLifetime = rateLimit({
++  windowMs: PAIRING_TTL_SECONDS * 1000,
++  max: MAX_PAIRING_CREATES_PER_LIFETIME,
+   key: req => clientAddress(req),
+ });
+-// A request the first budget refuses does not count toward the second
+-export const createLimit: express.RequestHandler = (req, res, next) =>
+-  createPerMinute(req, res, () => createPerLifetime(req, res, next));
+ export const pollLimit = rateLimit({
+   windowMs: 60_000,
+-  max: 60,
++  max: MAX_POLLS_PER_MINUTE,
+   key: req => clientAddress(req),
+ });
+ // A budget of its own, so that the polls of the devices behind an address
+@@ -95,15 +101,80 @@ export const cancelLimit = rateLimit({
+ });
+ // Guessing a code means calling claim, reject, lookup or screen, so they share
+ // one budget
++const accountOf = (req: express.Request) =>
++  jose.decodeJwt(req.session?.id_token).sub ?? "unknown";
+ export const userLimit = rateLimit({
+   windowMs: 60_000,
+   max: 10,
+-  key: req => jose.decodeJwt(req.session?.id_token).sub ?? "unknown",
++  key: accountOf,
++});
++// Codes live for days, so guesses at 10 a minute would add up. An account is
++// only in the table while it has a wrong code of the last day.
++const takeMiss = missLimit({
++  windowMs: 24 * 60 * 60 * 1000,
++  max: 100,
++  maxKeys: 100_000,
+ });
+ 
++/**
++ * A route that takes a user code. A code it does not find counts against the
++ * account, and past the limit every code is refused, right or wrong, before it
++ * is looked at. `found` is for a route that answers 404 for a code that exists.
++ */
++const codeRoute =
++  (
++    handler: (
++      req: express.Request,
++      res: express.Response,
++      found: () => void,
++    ) => Promise<unknown>,
++  ) =>
++  async (req: express.Request, res: express.Response) => {
++    const giveBack = takeMiss(accountOf(req), res);
++    let missed = false;
++    let exists = false;
++    try {
++      return await handler(req, res, () => (exists = true));
++    } catch (e) {
++      missed = e instanceof NotFoundError && !exists;
++      throw e;
++    } finally {
++      if (!missed) giveBack();
++    }
++  };
++
++// One line in the log for a device and hour, however often it asks
++const PENDING_CAP_LOG_MS = 60 * 60 * 1000;
++const MAX_PENDING_CAP_LOGS = 10_000;
++const pendingCapLogs = new Map<string, number>();
++const logPendingCap = (deviceId: string) => {
++  const now = Date.now();
++  // In the order they were logged
++  for (const [id, at] of pendingCapLogs) {
++    if (at > now - PENDING_CAP_LOG_MS) break;
++    pendingCapLogs.delete(id);
++  }
++  if (pendingCapLogs.has(deviceId) || pendingCapLogs.size >= MAX_PENDING_CAP_LOGS) return;
++  pendingCapLogs.set(deviceId, now);
++  // Quoted, as anyone can send any text for a device id
++  console.warn(
++    `Refused an enrollment: device ${JSON.stringify(deviceId)} already has ${MAX_ENROLLMENTS_PER_DEVICE} pending`,
++  );
++};
++
+ const hashSecret = (secret: string) =>
+   crypto.createHash("sha256").update(secret).digest("hex");
+ 
++/**
++ * What is stored of the address that asked. Keyed, as all IPv4 addresses could
++ * be hashed to find the one behind a plain hash.
++ */
++const clientHashOf = (req: express.Request) =>
++  crypto
++    .createHmac("sha256", process.env.COOKIE_SECRET ?? "")
++    .update(`enrollment client ${clientAddress(req)}`)
++    .digest("hex");
++
+ const hashMatches = (storedHash: string, secretHash: string) =>
+   crypto.timingSafeEqual(Buffer.from(storedHash, "hex"), Buffer.from(secretHash, "hex"));
+ 
+@@ -169,7 +240,14 @@ const isUniqueViolation = (e: unknown) =>
+ // row: columns are UTC timestamps, and clock_timestamp() moves while a
+ // statement waits on a lock, unlike now(), which is fixed at transaction start
+ const DB_NOW = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC')`;
+-const DB_EXPIRY = Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC' + ${ENROLLMENT_TTL_SECONDS} * interval '1 second')`;
++// The same for a statement that waits for no lock. An index on expiresAt can be
++// used with it, and not with clock_timestamp(), which differs for each row.
++const DB_STATEMENT_NOW = Prisma.sql`(statement_timestamp() AT TIME ZONE 'UTC')`;
++/** A lifetime from now, for an enrollment with this nonce hash or with none. */
++const dbExpiry = (nonceHash: string | null) =>
++  Prisma.sql`(clock_timestamp() AT TIME ZONE 'UTC' + ${
++    nonceHash ? PAIRING_TTL_SECONDS : ENROLLMENT_TTL_SECONDS
++  } * interval '1 second')`;
+ 
+ type Enrollment = {
+   id: bigint;
+@@ -193,7 +271,7 @@ const COLUMNS = Prisma.sql`
+ const NOT_PAIRING = Prisma.sql`"pairingNonceHash" IS NULL`;
+ 
+ const deleteExpired = (db: Prisma.TransactionClient | typeof prisma = prisma) =>
+-  db.$executeRaw`DELETE FROM "DeviceEnrollment" WHERE "expiresAt" <= ${DB_NOW}`;
++  db.$executeRaw`DELETE FROM "DeviceEnrollment" WHERE "expiresAt" <= ${DB_STATEMENT_NOW}`;
+ 
+ /**
+  * The unexpired enrollment matching `where`, with its row locked. The lock is
+@@ -229,6 +307,9 @@ export const Create = async (req: express.Request, res: express.Response) => {
+   const image = decodeScreen(screen);
+   // Without enrollment by address no call has a nonce, and the field is unknown
+   const nonceHash = PAIRING ? pairingNonceHash(pairingNonce) : null;
++  // Only now, so that a malformed request does not count
++  if (nonceHash) createPerPairingLifetime(req, res, () => {});
++  const clientHash = clientHashOf(req);
+ 
+   await deleteExpired();
+ 
+@@ -236,6 +317,10 @@ export const Create = async (req: express.Request, res: express.Response) => {
+     const userCode = generateUserCode();
+     try {
+       const enrollment = await prisma.$transaction(async tx => {
++        // One request at a time per client address, so its cap cannot be raced
++        // past. Always before the lock of the device: no two requests can wait
++        // for each other.
++        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${clientHash}, 1))`;
+         // One request at a time per device, so the cap and the lookup of an
+         // existing enrollment cannot be raced past
+         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${deviceId}, 0))`;
+@@ -270,19 +355,37 @@ export const Create = async (req: express.Request, res: express.Response) => {
+         }
+         // Decided enrollments wait for the device to collect them: they do not count
+         if (existing.filter(e => e.status === "pending").length >= MAX_ENROLLMENTS_PER_DEVICE) {
+-          throw new TooManyRequestsError("Too many pending enrollments for this device");
++          logPendingCap(deviceId);
++          throw Object.assign(
++            new TooManyRequestsError("Too many pending enrollments for this device"),
++            { error: "too_many_pending" },
++          );
++        }
++
++        // The rows themselves are counted, so neither the end of a window, nor a
++        // claim that extends one, nor a restart lets an address have more
++        const [address] = await tx.$queryRaw<{ live: bigint; seconds: number }[]>`
++          SELECT count(*) AS live,
++            extract(epoch FROM min("expiresAt") - ${DB_STATEMENT_NOW})::float8 AS seconds
++          FROM "DeviceEnrollment"
++          WHERE "clientHash" = ${clientHash} AND "expiresAt" > ${DB_STATEMENT_NOW}`;
++        if (address.live >= MAX_LIVE_PER_ADDRESS) {
++          res.set?.("Retry-After", String(Math.ceil(address.seconds)));
++          throw new TooManyRequestsError("Too many enrollments from this address");
+         }
+ 
+         const [{ live }] = await tx.$queryRaw<{ live: bigint }[]>`
+-          SELECT count(*) AS live FROM "DeviceEnrollment" WHERE "expiresAt" > ${DB_NOW}`;
++          SELECT count(*) AS live FROM "DeviceEnrollment" WHERE "expiresAt" > ${DB_STATEMENT_NOW}`;
+         if (live >= MAX_LIVE_ENROLLMENTS) {
+           throw new TooManyRequestsError("Too many enrollments");
+         }
+ 
+         const [created] = await tx.$queryRaw<Enrollment[]>`
+           INSERT INTO "DeviceEnrollment"
+-            ("deviceId", "secretHash", "userCode", "expiresAt", "screen", "pairingNonceHash")
+-          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${DB_EXPIRY}, ${image}, ${nonceHash})
++            ("deviceId", "secretHash", "userCode", "expiresAt", "screen", "pairingNonceHash",
++              "clientHash")
++          VALUES (${deviceId}, ${secretHash}, ${userCode}, ${dbExpiry(nonceHash)}, ${image}, ${nonceHash},
++            ${clientHash})
+           RETURNING ${COLUMNS}`;
+         return created;
+       });
+@@ -306,7 +409,8 @@ const notFound = () => new NotFoundError("Enrollment not found");
+ /**
+  * The enrollment of the device in the body that was made with the secret in
+  * the body, whatever its status and expired or not. The secret is hashed and
+- * compared with every stored hash of the device in constant time.
++ * compared with every stored hash of the device in constant time. This one
++ * lookup by an index is all the work that a wrong device or secret causes.
+  */
+ const findBySecret = async (body: unknown) => {
+   const { deviceId, secret } = (body ?? {}) as Record<string, unknown>;
+@@ -322,24 +426,30 @@ const findBySecret = async (body: unknown) => {
+   }
+ 
+   const secretHash = hashSecret(secret);
+-  const candidates = await prisma.deviceEnrollment.findMany({
+-    where: { deviceId },
+-    select: { id: true, secretHash: true },
+-  });
++  const candidates = await prisma.$queryRaw<
++    { id: bigint; secretHash: string; expired: boolean }[]
++  >`
++    SELECT "id", "secretHash", "expiresAt" <= ${DB_NOW} AS "expired"
++    FROM "DeviceEnrollment" WHERE "deviceId" = ${deviceId}`;
+   const match = candidates.reduce<(typeof candidates)[number] | undefined>(
+     (found, c) => (hashMatches(c.secretHash, secretHash) ? c : found),
+     undefined,
+   );
+   if (!match) throw notFound();
+-  return { deviceId, id: match.id };
++  return { deviceId, id: match.id, expired: match.expired };
+ };
+ 
+-const deleteIfExpired = (tx: Prisma.TransactionClient, id: bigint) =>
++const deleteIfExpired = (tx: Prisma.TransactionClient | typeof prisma, id: bigint) =>
+   tx.$executeRaw`
+     DELETE FROM "DeviceEnrollment" WHERE "id" = ${id} AND "expiresAt" <= ${DB_NOW}`;
+ 
+ export const Poll = async (req: express.Request, res: express.Response) => {
+-  const { deviceId, id } = await findBySecret(req.body);
++  const { deviceId, id, expired } = await findBySecret(req.body);
++  // Before the provider is needed, so that it cannot turn this into an error
++  if (expired) {
++    await deleteIfExpired(prisma, id);
++    throw notFound();
++  }
+ 
+   // Discover the provider first, so that a failure does not create the token.
+   const { issuer, clientId } = await oidcProvider();
+@@ -506,7 +616,7 @@ export const claimEnrollment = async (
+ 
+       await tx.$executeRaw`
+         UPDATE "DeviceEnrollment"
+-        SET "status" = 'approved', "expiresAt" = ${DB_EXPIRY}, "screen" = NULL
++        SET "status" = 'approved', "expiresAt" = ${dbExpiry(enrollment.pairingNonceHash)}, "screen" = NULL
+         WHERE "id" = ${enrollment.id}`;
+       // The device's other codes are moot now, and what they show is not for
+       // anyone but its owner
+@@ -549,13 +659,13 @@ export const withdrawPairing = (nonce: string) =>
+     where: { pairingNonceHash: hashSecret(nonce), status: "pending" },
+   });
+ 
+-export const Claim = async (req: express.Request, res: express.Response) => {
++export const Claim = codeRoute(async (req, res) => {
+   const { sub } = jose.decodeJwt(req.session?.id_token);
+   const { userCode, name } = (req.body ?? {}) as Record<string, unknown>;
+   return res.json(await claimEnrollment(sub, userCode, name));
+-};
++});
+ 
+-export const Reject = async (req: express.Request, res: express.Response) => {
++export const Reject = codeRoute(async (req, res) => {
+   const code = normalizeUserCode((req.body ?? {}).userCode);
+ 
+   await deleteExpired();
+@@ -569,7 +679,7 @@ export const Reject = async (req: express.Request, res: express.Response) => {
+         // As for a claim: the device has a lifetime from now to collect the answer
+         await tx.$executeRaw`
+           UPDATE "DeviceEnrollment"
+-          SET "status" = 'rejected', "screen" = NULL, "expiresAt" = ${DB_EXPIRY}
++          SET "status" = 'rejected', "screen" = NULL, "expiresAt" = ${dbExpiry(null)}
+           WHERE "id" = ${enrollment.id}`;
+         return true;
+       })
+@@ -577,7 +687,7 @@ export const Reject = async (req: express.Request, res: express.Response) => {
+   if (!rejected) throw new NotFoundError("Enrollment not found");
+ 
+   return res.status(204).send();
+-};
++});
+ 
+ // A device adopted the other way keeps its pending codes until they expire or
+ // are claimed. They can no longer be claimed, so they show nothing either.
+@@ -599,7 +709,7 @@ const findPending = async (code: string | null) => {
+ };
+ 
+ /** What a code stands for, so a user can look before claiming it. Claims nothing. */
+-export const Lookup = async (req: express.Request, res: express.Response) => {
++export const Lookup = codeRoute(async (req, res) => {
+   const enrollment = await findPending(normalizeUserCode(req.query?.userCode, "query"));
+   if (!enrollment) throw new NotFoundError("Enrollment not found");
+ 
+@@ -609,20 +719,21 @@ export const Lookup = async (req: express.Request, res: express.Response) => {
+     expiresAt: enrollment.expiresAt.toISOString(),
+     hasScreen: enrollment.hasScreen,
+   });
+-};
++});
+ 
+-export const Screen = async (req: express.Request, res: express.Response) => {
++export const Screen = codeRoute(async (req, res, found) => {
+   const code = normalizeUserCode(req.query?.userCode, "query");
+ 
+   await deleteExpired();
+   const [enrollment] = code
+-    ? await prisma.$queryRaw<{ screen: Uint8Array }[]>`
++    ? await prisma.$queryRaw<{ screen: Uint8Array | null }[]>`
+         SELECT "screen" FROM "DeviceEnrollment"
+         WHERE "userCode" = ${code} AND "status" = 'pending' AND "expiresAt" > ${DB_NOW}
+-          AND "screen" IS NOT NULL AND ${NOT_ADOPTED} AND ${NOT_PAIRING}`
++          AND ${NOT_ADOPTED} AND ${NOT_PAIRING}`
+     : [];
+   // No such code and a code without an image answer the same
+-  if (!enrollment) throw new NotFoundError("Enrollment not found");
++  if (enrollment) found();
++  if (!enrollment?.screen) throw new NotFoundError("Enrollment not found");
+ 
+   // The bytes came from a device nobody has vouched for yet: they are only
+   // ever an image, shown in place and never kept by a cache
+@@ -633,7 +744,7 @@ export const Screen = async (req: express.Request, res: express.Response) => {
+     "Content-Disposition": "inline",
+   });
+   return res.send(Buffer.from(enrollment.screen));
+-};
++});
+ 
+ // Listing every pending enrollment shows its device id and code to any
+ // signed-in user, so it is for deployments where that is acceptable
+diff --git a/src/errors.ts b/src/errors.ts
+index eece455..d541a6e 100644
+--- a/src/errors.ts
++++ b/src/errors.ts
+@@ -1,6 +1,8 @@
+ export class HttpError extends Error {
+   status: number;
+   code?: string;
++  /** A fixed word that goes into the answer, for a client that has to tell the cause. */
++  error?: string;
+ 
+   constructor(status: number, m?: string) {
+     super(m);
+diff --git a/src/index.ts b/src/index.ts
+index c504bdc..1f5f4a7 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -263,6 +263,7 @@ app.use(
+     const payload = {
+       name: err.name,
+       message: err.message,
++      ...(err instanceof HttpError && err.error && { error: err.error }),
+       ...(isProduction ? {} : { stack: err.stack }),
+     };
+ 
+diff --git a/src/miss-limit.ts b/src/miss-limit.ts
+new file mode 100644
+index 0000000..1adbdb4
+--- /dev/null
++++ b/src/miss-limit.ts
+@@ -0,0 +1,54 @@
++import { TooManyRequestsError } from "./errors";
++import type { Response } from "express";
++
++/**
++ * At most `max` misses in any `windowMs` for each key, counted in this
++ * process's memory. A miss is taken before the work that may turn out to be
++ * one, so that requests at the same moment cannot pass the limit together, and
++ * `take` returns a function that gives it back. While `maxKeys` keys have
++ * misses, a new key is refused: none is forgotten to make room.
++ */
++export const missLimit = (options: {
++  windowMs: number;
++  max: number;
++  maxKeys: number;
++}) => {
++  // When each miss was taken, oldest first
++  const misses = new Map<string, number[]>();
++  let lastSweep = 0;
++
++  const refuse = (res: Response, seconds: number) => {
++    res.set?.("Retry-After", String(Math.ceil(seconds)));
++    return new TooManyRequestsError("Too many requests");
++  };
++
++  return (key: string, res: Response) => {
++    const now = Date.now();
++    const recent = (times: number[]) => times.filter(at => at > now - options.windowMs);
++
++    if (!misses.has(key) && misses.size >= options.maxKeys) {
++      // At most once a second, so a full map does not cost a scan per request
++      if (now - lastSweep >= 1000) {
++        lastSweep = now;
++        for (const [k, times] of misses) {
++          if (recent(times).length === 0) misses.delete(k);
++        }
++      }
++      if (misses.size >= options.maxKeys) throw refuse(res, options.windowMs / 1000);
++    }
++
++    const times = recent(misses.get(key) ?? []);
++    if (times.length >= options.max) {
++      throw refuse(res, (times[0] + options.windowMs - now) / 1000);
++    }
++    misses.set(key, [...times, now]);
++
++    return () => {
++      const left = [...(misses.get(key) ?? [])];
++      const at = left.indexOf(now);
++      if (at >= 0) left.splice(at, 1);
++      if (left.length > 0) misses.set(key, left);
++      else misses.delete(key);
++    };
++  };
++};
+diff --git a/test/enrollment-routes.test.ts b/test/enrollment-routes.test.ts
+index 25f3e6d..bd02efb 100644
+--- a/test/enrollment-routes.test.ts
++++ b/test/enrollment-routes.test.ts
+@@ -117,6 +117,33 @@ describe("enrollment routes", () => {
+     expect((await created.json()).name).toBe("UnprocessableEntityError");
+   });
+ 
++  it("says in a field of its own that a device has 3 pending enrollments", async () => {
++    const deviceId = `${DEVICE_PREFIX}full`;
++    const ask = (secret: string) =>
++      fetch(`${apiUrl}/devices/enrollments`, {
++        method: "POST",
++        headers: { "content-type": "application/json", "x-real-ip": "198.51.100.70" },
++        body: JSON.stringify({
++          deviceId,
++          secretHash: createHash("sha256").update(secret).digest("hex"),
++        }),
++      });
++    for (const secret of ["a", "b", "c"]) expect((await ask(secret)).status).toBe(201);
++
++    const refused = await ask("d");
++
++    expect(refused.status).toBe(429);
++    const body = await refused.json();
++    expect(body).toMatchObject({ name: "TooManyRequestsError", error: "too_many_pending" });
++    expect(JSON.stringify({ ...body, stack: undefined })).not.toContain(deviceId);
++
++    // The limit of a minute is another matter
++    for (let sent = 4; sent < 10; sent++) await ask("a");
++    const limited = await ask("a");
++    expect(limited.status).toBe(429);
++    expect(await limited.json()).not.toHaveProperty("error");
++  });
++
+   describe("a body the JSON parser refuses", () => {
+     // What express.json() takes by default; the create route does not get more
+     const JSON_LIMIT = 100 * 1024;
+@@ -288,6 +315,7 @@ describe("enrollment routes", () => {
+     });
+ 
+     it("allows 60 a minute per client address, apart from the polls of that address", async () => {
++      const { pollLimit } = await import("../src/enrollments");
+       const poll = (address: string) =>
+         fetch(`${apiUrl}/devices/enrollments/poll`, {
+           method: "POST",
+@@ -296,7 +324,12 @@ describe("enrollment routes", () => {
+         });
+       const from = "198.51.100.60";
+       // The polls of an address use up their own budget
+-      for (let i = 0; i < 60; i++) expect((await poll(from)).status).toBe(404);
++      expect((await poll(from)).status).toBe(404);
++      // All but the first go to the limiter itself: there are 7500 a minute
++      const req = { headers: { "x-real-ip": from } } as unknown as express.Request;
++      const next = vi.fn();
++      for (let i = 1; i < 7500; i++) pollLimit(req, {} as express.Response, next);
++      expect(next).toHaveBeenCalledTimes(7499);
+       expect((await poll(from)).status).toBe(429);
+ 
+       for (let i = 0; i < 60; i++) {
+diff --git a/test/enrollments.test.ts b/test/enrollments.test.ts
+index ada1788..a044bcb 100644
+--- a/test/enrollments.test.ts
++++ b/test/enrollments.test.ts
+@@ -25,6 +25,7 @@ const {
+   Settings,
+   createLimit,
+   enrollmentTtlSeconds,
++  pollLimit,
+ } = await import("../src/enrollments");
+ const { Delete } = await import("../src/devices");
+ 
+@@ -186,15 +187,15 @@ describe("device enrollment", () => {
+   });
+ 
+   describe("POST /devices/enrollments", () => {
+-    it("answers 201 with a user code, an expiry in 15 minutes by default and the poll interval", async () => {
++    it("answers 201 with a user code, an expiry in 48 hours by default and the poll interval", async () => {
+       const res = await create();
+ 
+       expect(res._status).toBe(201);
+       expect(res._json.userCode).toMatch(CODE_PATTERN);
+       expect(res._json.interval).toBe(5);
+       const expiresIn = new Date(res._json.expiresAt).getTime() - Date.now();
+-      expect(expiresIn).toBeGreaterThan(14 * 60_000);
+-      expect(expiresIn).toBeLessThanOrEqual(15 * 60_000);
++      expect(expiresIn).toBeGreaterThan((48 * 60 - 1) * 60_000);
++      expect(expiresIn).toBeLessThanOrEqual(48 * 60 * 60_000);
+     });
+ 
+     it("stores the hash of the secret and never the secret", async () => {
+@@ -1389,22 +1390,22 @@ describe("device enrollment", () => {
+       vi.resetModules();
+     });
+ 
+-    it("defaults to 900 seconds when it is not set or empty", () => {
+-      expect(enrollmentTtlSeconds(undefined)).toBe(900);
+-      expect(enrollmentTtlSeconds("")).toBe(900);
++    it("defaults to 172800 seconds when it is not set or empty", () => {
++      expect(enrollmentTtlSeconds(undefined)).toBe(172800);
++      expect(enrollmentTtlSeconds("")).toBe(172800);
+     });
+ 
+-    it("accepts 60 to 86400 seconds", () => {
++    it("accepts 60 to 604800 seconds", () => {
+       expect(enrollmentTtlSeconds("60")).toBe(60);
+       expect(enrollmentTtlSeconds("3600")).toBe(3600);
+-      expect(enrollmentTtlSeconds("86400")).toBe(86400);
++      expect(enrollmentTtlSeconds("604800")).toBe(604800);
+     });
+ 
+-    it.each(["59", "86401", "0", "-900", "900.5", "9e2", "0x384", "15m", " 900", "true"])(
++    it.each(["59", "604801", "0", "-900", "900.5", "9e2", "0x384", "15m", " 900", "true"])(
+       "refuses %j, naming the variable and the range",
+       value => {
+         expect(() => enrollmentTtlSeconds(value)).toThrow(
+-          `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 86400, got "${value}"`,
++          `ENROLLMENT_TTL_SECONDS must be a whole number of seconds from 60 to 604800, got "${value}"`,
+         );
+       },
+     );
+@@ -1413,7 +1414,7 @@ describe("device enrollment", () => {
+       await expect(withLifetime("30")).rejects.toThrow(/ENROLLMENT_TTL_SECONDS must be/);
+     });
+ 
+-    it.each([60, 86400])("gives a new enrollment %d seconds", async seconds => {
++    it.each([60, 604800])("gives a new enrollment %d seconds", async seconds => {
+       const enrollments = await withLifetime(String(seconds));
+ 
+       const res = await call(
+@@ -1511,56 +1512,525 @@ describe("device enrollment", () => {
+         return next;
+       };
+ 
+-      it("allows 100 per lifetime and refuses the next with Retry-After", () => {
+-        const next = send(createLimit, "192.0.2.31", 100);
+-        expect(next).toHaveBeenCalledTimes(100);
++      it("keeps the limit of 10 a minute", () => {
++        const next = send(createLimit, "192.0.2.34", 10);
++        expect(next).toHaveBeenCalledTimes(10);
+ 
+-        // A new minute, so only the budget of the lifetime can refuse
+-        vi.advanceTimersByTime(MINUTE);
+         const res = response();
+-        expect(() => createLimit(from("192.0.2.31"), res, next)).toThrow(
++        expect(() => createLimit(from("192.0.2.34"), res, next)).toThrow(
+           expect.objectContaining({ status: 429 }),
+         );
+-        expect(next).toHaveBeenCalledTimes(100);
+-        // 10 of the 15 minutes have passed
+-        expect(res.set).toHaveBeenCalledWith("Retry-After", "300");
++        expect(res.set).toHaveBeenCalledWith("Retry-After", "60");
++      });
++    });
+ 
+-        // Another address has a budget of its own
+-        expect(() => createLimit(from("192.0.2.32"), response(), next)).not.toThrow();
++    describe("live enrollments, per client address", () => {
++      const HOUR = 3600;
++      const askFrom = (address: string, n: number | string, body: object = {}) =>
++        ({
++          body: { deviceId: `enrollments-test-site-${n}`, secretHash: SECRET_HASH, ...body },
++          headers: {},
++          socket: { remoteAddress: address },
++        }) as unknown as Request;
++      const live = () =>
++        testPrisma.deviceEnrollment.count({
++          where: {
++            deviceId: { startsWith: "enrollments-test-site-" },
++            expiresAt: { gt: new Date() },
++          },
++        });
++      /** As if the time had passed: the database has a clock of its own. */
++      const age = (seconds: number) =>
++        testPrisma.$executeRaw`
++          UPDATE "DeviceEnrollment" SET "expiresAt" = "expiresAt" - ${seconds} * interval '1 second'
++          WHERE "deviceId" LIKE 'enrollments-test-site-%'`;
++      /** Gives an address `count` live rows, the first `decided` of them approved. */
++      const fill = async (address: string, count: number, decided = 0) => {
++        await call(Create, askFrom(address, `${address}-0`));
++        const first = await testPrisma.deviceEnrollment.findFirstOrThrow({
++          where: { deviceId: `enrollments-test-site-${address}-0` },
++        });
++        const { id, userCode, ...row } = first;
++        await testPrisma.deviceEnrollment.createMany({
++          data: Array.from({ length: count - 1 }, (_, n) => ({
++            ...row,
++            deviceId: `enrollments-test-site-${address}-${n + 1}`,
++            userCode: `${address}-${n + 1}`,
++            status: n < decided ? "approved" : "pending",
++          })),
++        });
++        return first;
++      };
+ 
+-        // And the first one again when the lifetime is over
+-        vi.advanceTimersByTime(5 * MINUTE);
+-        expect(() => createLimit(from("192.0.2.31"), response(), next)).not.toThrow();
++      it("are never more than 1000, also when a window ends and the next one begins", async () => {
++        vi.useFakeTimers({ toFake: ["Date"] });
++        const address = "192.0.2.41";
++        // The clocks of the limiter and of the rows move together
++        const pass = async (seconds: number) => {
++          vi.setSystemTime(Date.now() + seconds * 1000);
++          await age(seconds);
++        };
++        /** Ten requests, the most of a minute, with those that `store` for real. */
++        let asked = 0;
++        const minute = async (store: boolean) => {
++          for (let sent = 0; sent < 10; sent++) {
++            const req = askFrom(address, `window-${asked++}`);
++            try {
++              let allowed = false;
++              createLimit(req, mockResponse(), () => (allowed = true));
++              if (allowed && store) await call(Create, req);
++            } catch (e) {
++              expect(e).toMatchObject({ status: 429 });
++            }
++          }
++        };
++        const start = Date.now();
++        const liveNow = () =>
++          testPrisma.deviceEnrollment.count({
++            where: {
++              deviceId: { startsWith: "enrollments-test-site-" },
++              // The rows were aged, and the clock of the database was not moved
++              expiresAt: { gt: new Date(start) },
++            },
++          });
++        try {
++          // The worst case of a fixed window: one request opens it, 999 come in
++          // its last minutes, and as many as it takes when the next one begins
++          await call(Create, askFrom(address, "opens"));
++          createLimit(askFrom(address, "opens"), mockResponse(), () => {});
++          await pass(48 * HOUR - 100 * 60);
++          for (let n = 0; n < 99; n++) {
++            await minute(false);
++            await pass(60);
++          }
++          await fill(address, 999);
++          await pass(120);
++          expect(await liveNow()).toBe(999);
++
++          for (let n = 0; n < 5; n++) {
++            await minute(true);
++            await pass(60);
++          }
++          expect(await liveNow()).toBe(1000);
++        } finally {
++          vi.useRealTimers();
++        }
+       });
+ 
+-      it("counts over the configured lifetime", async () => {
+-        const enrollments = await withLifetime("3600");
+-        const next = send(enrollments.createLimit, "192.0.2.33", 100);
+-        expect(next).toHaveBeenCalledTimes(100);
++      it("count when decided too, are refused past 1000 with Retry-After, and make room as they end", async () => {
++        const first = await fill("192.0.2.42", 1000, 400);
++        await testPrisma.deviceEnrollment.update({
++          where: { id: first.id },
++          data: { expiresAt: new Date(Date.now() + 600_000) },
++        });
+ 
+-        // Past the default lifetime, and still inside the configured one
+-        vi.advanceTimersByTime(20 * MINUTE);
+-        expect(() =>
+-          enrollments.createLimit(from("192.0.2.33"), response(), next),
+-        ).toThrow(expect.objectContaining({ status: 429 }));
++        const res = mockResponse();
++        await expect(Create(askFrom("192.0.2.42", "next"), res)).rejects.toMatchObject({
++          status: 429,
++        });
++        const [name, seconds] = vi.mocked(res.set).mock.calls[0] as unknown as string[];
++        expect(name).toBe("Retry-After");
++        const retryAfter = Number(seconds);
++        expect(retryAfter).toBeGreaterThan(570);
++        expect(retryAfter).toBeLessThanOrEqual(600);
++        // The device may still repeat a request, and another address may ask
++        const again = await call(Create, askFrom("192.0.2.42", "192.0.2.42-0"));
++        expect(again._json.expiresAt).toBeTruthy();
++        expect((await call(Create, askFrom("192.0.2.43", "other")))._status).toBe(201);
++
++        await testPrisma.deviceEnrollment.update({
++          where: { id: first.id },
++          data: { expiresAt: new Date(Date.now() - 1000) },
++        });
++        expect((await call(Create, askFrom("192.0.2.42", "next")))._status).toBe(201);
++        expect(await live()).toBe(1001);
++      });
++
++      it("stay within the cap when requests arrive at once", async () => {
++        await fill("192.0.2.44", 998);
++
++        const results = await Promise.allSettled(
++          Array.from({ length: 6 }, (_, n) =>
++            call(Create, askFrom("192.0.2.44", `rush-${n}`)),
++          ),
++        );
+ 
+-        vi.advanceTimersByTime(31 * MINUTE);
+-        expect(() =>
+-          enrollments.createLimit(from("192.0.2.33"), response(), next),
+-        ).not.toThrow();
++        expect(results.filter(r => r.status === "fulfilled")).toHaveLength(2);
++        expect(await live()).toBe(1000);
+       });
+ 
+-      it("keeps the limit of 10 a minute", () => {
+-        const next = send(createLimit, "192.0.2.34", 10);
+-        expect(next).toHaveBeenCalledTimes(10);
++      it("keep an address refused however many others ask, and refuse none of these", async () => {
++        vi.useFakeTimers({ toFake: ["Date"] });
++        try {
++          const ask = async (address: string, n: string, body?: object) => {
++            const req = askFrom(address, n, body);
++            let allowed = false;
++            createLimit(req, mockResponse(), () => (allowed = true));
++            expect(allowed).toBe(true);
++            return call(Create, req);
++          };
++          const spent = "192.0.2.45";
++          await fill(spent, 1000);
++          // As the limiter of a lifetime would have counted them
++          for (let n = 0; n < 100; n++) {
++            for (let sent = 0; sent < 10; sent++) {
++              createLimit(askFrom(spent, "x"), mockResponse(), () => {});
++            }
++            vi.advanceTimersByTime(60_000);
++          }
++          await rejection(ask(spent, "spent-more"), 429);
++
++          // More addresses than a limiter has room for, with requests that are
++          // malformed and so leave nothing behind
++          for (let n = 0; n < 11_000; n++) {
++            if (n % 5500 === 0) vi.advanceTimersByTime(60_000);
++            await expect(ask(`other-${n}`, "x", { secretHash: "" })).rejects.toMatchObject({
++              status: 422,
++            });
++          }
++          vi.advanceTimersByTime(60_000);
++
++          expect((await ask("192.0.2.46", "new"))._status).toBe(201);
++          await rejection(ask(spent, "spent-more"), 429);
++        } finally {
++          vi.useRealTimers();
++        }
++      });
+ 
+-        const res = response();
+-        expect(() => createLimit(from("192.0.2.34"), res, next)).toThrow(
++      it("store a keyed hash of the address and not the address", async () => {
++        await call(Create, askFrom("192.0.2.47", "hash"));
++
++        const row = await testPrisma.deviceEnrollment.findFirstOrThrow({
++          where: { deviceId: "enrollments-test-site-hash" },
++        });
++        expect(row.clientHash).toMatch(/^[0-9a-f]{64}$/);
++        const plain = ["192.0.2.47", "enrollment client 192.0.2.47"].map(text =>
++          createHash("sha256").update(text).digest("hex"),
++        );
++        expect(plain).not.toContain(row.clientHash);
++        expect(Object.values(row).map(String).join()).not.toContain("192.0.2.47");
++      });
++    });
++
++    describe("polls, per client address", () => {
++      it("allows 500 devices that poll every 5 seconds, and not without end", () => {
++        const req = {
++          headers: {},
++          socket: { remoteAddress: "192.0.2.36" },
++        } as unknown as Request;
++        const next = vi.fn();
++        // Each device polls 12 times in a minute, and once more at its edge
++        for (let sent = 0; sent < 500 * 13; sent++) pollLimit(req, mockResponse(), next);
++        expect(next).toHaveBeenCalledTimes(6500);
++
++        for (let sent = 6500; sent < 7500; sent++) pollLimit(req, mockResponse(), next);
++        expect(() => pollLimit(req, mockResponse(), next)).toThrow(
+           expect.objectContaining({ status: 429 }),
+         );
+-        expect(res.set).toHaveBeenCalledWith("Retry-After", "60");
+       });
+     });
++
++    describe("an enrollment by address", () => {
++      const NONCE = "0123456789abcdef".repeat(4);
++      const withPairing = (seconds: string) => {
++        vi.stubEnv("ENROLLMENT_BY_ADDRESS", "true");
++        vi.stubEnv("ENROLLMENT_ADDRESS_ALLOW", "192.0.2.0/24");
++        vi.stubEnv("ENROLLMENT_PUBLIC_API_URL", "https://api.example.test");
++        vi.stubEnv("ENROLLMENT_PUBLIC_APP_URL", "https://app.example.test");
++        return withLifetime(seconds);
++      };
++      const secondsLeft = async () => {
++        const row = await testPrisma.deviceEnrollment.findFirstOrThrow({
++          where: { deviceId: DEVICE_ID },
++        });
++        return { status: row.status, left: (row.expiresAt.getTime() - Date.now()) / 1000 };
++      };
++
++      it.each([
++        ["", 900],
++        ["604800", 900],
++        ["60", 60],
++      ])("with ENROLLMENT_TTL_SECONDS=%j lives %d seconds, before and after the claim", async (ttl, seconds) => {
++        const enrollments = await withPairing(ttl);
++        const created = await call(
++          enrollments.Create,
++          bodyRequest({
++            deviceId: DEVICE_ID,
++            secretHash: SECRET_HASH,
++            pairingNonce: NONCE,
++          }),
++        );
++        const pending = await secondsLeft();
++        expect(pending.left).toBeGreaterThan(seconds - 30);
++        expect(pending.left).toBeLessThanOrEqual(seconds);
++
++        await testPrisma.deviceEnrollment.updateMany({
++          where: { deviceId: DEVICE_ID },
++          data: { expiresAt: new Date(Date.now() + 20_000) },
++        });
++        await enrollments.claimEnrollment(GOOGLE_ID, created._json.userCode, undefined, {
++          nonce: NONCE,
++          deviceId: DEVICE_ID,
++          signal: new AbortController().signal,
++        });
++
++        const approved = await secondsLeft();
++        expect(approved.status).toBe("approved");
++        expect(approved.left).toBeGreaterThan(seconds - 30);
++        expect(approved.left).toBeLessThanOrEqual(seconds);
++      });
++
++      it("leaves the lifetime of a device's own enrollment as it is", async () => {
++        const enrollments = await withPairing("604800");
++        await call(
++          enrollments.Create,
++          bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH }),
++        );
++        expect((await secondsLeft()).left).toBeGreaterThan(604_800 - 30);
++      });
++
++      it("has a budget of 100 requests in 15 minutes, apart from the others", async () => {
++        const enrollments = await withPairing("");
++        vi.useFakeTimers({ toFake: ["Date"] });
++        try {
++          const ask = (body: object) =>
++            call(enrollments.Create, {
++              body: { deviceId: DEVICE_ID, secretHash: SECRET_HASH, ...body },
++              headers: {},
++              socket: { remoteAddress: "192.0.2.37" },
++            } as unknown as Request);
++          const pairing = { pairingNonce: NONCE };
++          // A malformed request does not count
++          for (let sent = 0; sent < 100; sent++) {
++            await rejection(ask({ ...pairing, secretHash: "short" }), 422);
++          }
++          for (let sent = 0; sent < 100; sent++) await ask(pairing);
++          await rejection(ask(pairing), 429);
++          const own = { deviceId: "enrollments-test-own" };
++          expect((await ask(own))._status).toBe(201);
++
++          vi.advanceTimersByTime(15 * 60_000);
++          expect((await ask(pairing))._status).toBe(201);
++        } finally {
++          vi.useRealTimers();
++        }
++      });
++    });
++  });
++
++  describe("wrong codes, per account", () => {
++    const DAY = 24 * 60 * 60 * 1000;
++    const WRONG = "ZZZZ-ZZZZ";
++    const tooMany = { status: 429, name: "TooManyRequestsError", message: "Too many requests" };
++    const routes = {
++      claim: [Claim, (userCode: string, sub: string) => sessionRequest({ userCode }, sub)],
++      reject: [Reject, (userCode: string, sub: string) => sessionRequest({ userCode }, sub)],
++      lookup: [Lookup, (userCode: string, sub: string) => queryRequest({ userCode }, sub)],
++      screen: [Screen, (userCode: string, sub: string) => queryRequest({ userCode }, sub)],
++    } as const;
++    const names = Object.keys(routes) as (keyof typeof routes)[];
++    // Each request has a session of its own, as after a new login
++    const ask = (route: keyof typeof routes, userCode: string, sub: string) =>
++      call(routes[route][0], routes[route][1](userCode, sub));
++
++    beforeEach(() => {
++      vi.useFakeTimers({ toFake: ["Date"] });
++    });
++    afterEach(() => {
++      vi.useRealTimers();
++    });
++
++    it("are 100 in any 24 hours over all four routes, and then a right code is refused as well", async () => {
++      const code = (await create({ screen: jpeg().toString("base64") }))._json.userCode;
++      // Of its own, with no miss from another test
++      const sub = "enrollments-test-guesser";
++      await testPrisma.user.create({ data: { googleId: sub } });
++      for (let n = 0; n < 100; n++) {
++        if (n === 50) vi.advanceTimersByTime(DAY / 2);
++        await rejection(ask(names[n % 4], WRONG, sub), 404);
++      }
++
++      for (const route of names) {
++        for (const userCode of [WRONG, code]) {
++          const res = mockResponse();
++          const [handler, request] = routes[route];
++          await expect(handler(request(userCode, sub), res)).rejects.toMatchObject(tooMany);
++          expect(res.set, route).toHaveBeenCalledWith("Retry-After", String(DAY / 2000));
++        }
++      }
++      expect(await testPrisma.device.count({ where: { id: DEVICE_ID } })).toBe(0);
++
++      // Half of them are a day old: 50 more, and not another 100
++      vi.advanceTimersByTime(DAY / 2);
++      for (let n = 0; n < 50; n++) await rejection(ask("lookup", WRONG, sub), 404);
++      await rejection(ask("lookup", code, sub), 429);
++
++      // Another account is not held up
++      expect((await ask("lookup", code, "enrollments-test-third"))._status).toBe(200);
++    });
++
++    it("do not include codes that exist, also when what is asked for does not", async () => {
++      // No screen image, which is a 404 for a right code
++      const code = await enrol();
++      const sub = "enrollments-test-admin";
++      for (let n = 0; n < 150; n++) await ask("lookup", code, sub);
++      for (let n = 0; n < 150; n++) await rejection(ask("screen", code, sub), 404);
++
++      await rejection(ask("lookup", WRONG, sub), 404);
++      expect((await ask("lookup", code, sub))._status).toBe(200);
++    });
++  });
++
++  describe("a device with 3 pending enrollments", () => {
++    it("is logged once an hour at warning level, with the device id quoted", async () => {
++      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
++      vi.useFakeTimers({ toFake: ["Date"] });
++      try {
++        const deviceId = "enrollments-test-full\nforged line";
++        const ask = (hash: string) => create({ deviceId, secretHash: hash.repeat(64) });
++        for (const hash of ["a", "b", "c"]) await ask(hash);
++        expect(warn).not.toHaveBeenCalled();
++
++        for (const hash of ["d", "e", "f"]) {
++          await expect(ask(hash)).rejects.toMatchObject({
++            status: 429,
++            error: "too_many_pending",
++          });
++        }
++        expect(warn.mock.calls).toEqual([
++          [`Refused an enrollment: device ${JSON.stringify(deviceId)} already has 3 pending`],
++        ]);
++
++        vi.advanceTimersByTime(60 * 60 * 1000);
++        await rejection(ask("d"), 429);
++        expect(warn).toHaveBeenCalledTimes(2);
++      } finally {
++        vi.useRealTimers();
++      }
++    });
++  });
++
++  describe("an expired enrollment while the login provider cannot be reached", () => {
++    it("answers its poll 404, and a pending one with the error", async () => {
++      vi.resetModules();
++      // A module loaded again has not discovered the provider yet
++      const { Issuer: FreshIssuer } = await import("openid-client");
++      const discover = vi
++        .spyOn(FreshIssuer, "discover")
++        .mockRejectedValue(new Error("provider unreachable"));
++      vi.spyOn(Issuer, "discover").mockRejectedValue(new Error("provider unreachable"));
++      const fresh = await import("../src/enrollments");
++      try {
++        await enrol();
++        const pollRequest = () => bodyRequest({ deviceId: DEVICE_ID, secret: SECRET });
++        await expect(call(fresh.Poll, pollRequest())).rejects.toThrow("provider unreachable");
++
++        await testPrisma.deviceEnrollment.updateMany({
++          where: { deviceId: DEVICE_ID },
++          data: { expiresAt: new Date(Date.now() - 1000) },
++        });
++        await rejection(call(fresh.Poll, pollRequest()), 404);
++        expect(
++          await testPrisma.deviceEnrollment.count({ where: { deviceId: DEVICE_ID } }),
++        ).toBe(0);
++        discover.mockRestore();
++      } finally {
++        const { prisma } = await import("../src/db");
++        await prisma.$disconnect();
++        vi.resetModules();
++      }
++    });
++  });
++
++  describe("what the database does", () => {
++    type Plan = {
++      "Node Type": string;
++      "Index Name"?: string;
++      "Index Cond"?: string;
++      Plans?: Plan[];
++    };
++    const nodes = (plan: Plan): Plan[] => [plan, ...(plan.Plans ?? []).flatMap(nodes)];
++
++    /** The statements a call sends, and the plan of each on a table of 10000 rows. */
++    const statements = async (work: (handlers: typeof import("../src/enrollments")) => Promise<unknown>) => {
++      vi.resetModules();
++      const seen: { query: string; params: string }[] = [];
++      const { PrismaClient } = await import("@prisma/client");
++      const client = new PrismaClient({ log: [{ emit: "event", level: "query" }] });
++      client.$on("query", ({ query, params }) => seen.push({ query, params }));
++      vi.doMock("../src/db", () => ({ prisma: client }));
++      try {
++        await work(await import("../src/enrollments"));
++        await vi.waitFor(() => expect(seen.length).toBeGreaterThan(0));
++        await new Promise(resolve => setTimeout(resolve, 50));
++      } finally {
++        vi.doUnmock("../src/db");
++        await client.$disconnect();
++        vi.resetModules();
++      }
++      return seen;
++    };
++    const plan = async (query: string, params: string) => {
++      const literals = JSON.parse(params) as (string | number)[];
++      const sql = query.replace(/\$(\d+)/g, (_, n) => {
++        const value = literals[Number(n) - 1];
++        return typeof value === "number" ? `${value}` : `'${String(value).replace(/'/g, "''")}'`;
++      });
++      // Whether an index can answer it, and not whether that is cheaper just now:
++      // to count all rows, reading the table can be
++      const [, [row]] = await testPrisma.$transaction([
++        testPrisma.$executeRaw`SET LOCAL enable_seqscan = off`,
++        testPrisma.$queryRawUnsafe<{ "QUERY PLAN": { Plan: Plan }[] }[]>(
++          `EXPLAIN (FORMAT JSON) ${sql}`,
++        ),
++      ]);
++      return nodes(row["QUERY PLAN"][0].Plan);
++    };
++
++    beforeEach(async () => {
++      await testPrisma.deviceEnrollment.createMany({
++        data: Array.from({ length: 9000 }, (_, n) => ({
++          deviceId: `enrollments-test-plan-${n}`,
++          secretHash: SECRET_HASH,
++          userCode: `plan-${n}`,
++          clientHash: `client-${n % 20}`,
++          expiresAt: new Date(Date.now() + 3_600_000),
++        })),
++      });
++      await testPrisma.$executeRawUnsafe(`VACUUM ANALYZE "DeviceEnrollment"`);
++    });
++
++    it("is one lookup by an index for a poll that finds nothing", async () => {
++      const seen = await statements(({ Poll }) =>
++        rejection(call(Poll, bodyRequest({ deviceId: "enrollments-test-nobody", secret: "s" })), 404),
++      );
++
++      expect(seen).toHaveLength(1);
++      const used = await plan(seen[0].query, seen[0].params);
++      expect(used).toMatchObject([
++        {
++          "Index Name": "DeviceEnrollment_deviceId_secretHash_key",
++          "Index Cond": expect.stringContaining("deviceId"),
++        },
++      ]);
++    });
++
++    it("finds by an index what to clean up and what to count, for a new enrollment", async () => {
++      const seen = await statements(({ Create }) =>
++        call(Create, bodyRequest({ deviceId: DEVICE_ID, secretHash: SECRET_HASH })),
++      );
++
++      // The cleanup, the rows of the address, and all rows. The others are for
++      // one device.
++      const reads = seen.filter(
++        ({ query }) => /"expiresAt" (<=|>)/.test(query) && !/"deviceId" =/.test(query),
++      );
++      expect(reads).toHaveLength(3);
++      for (const { query, params } of reads) {
++        const conditions = (await plan(query, params)).map(node => node["Index Cond"]);
++        expect(conditions.join(), query).toContain("expiresAt");
++      }
++    });
+   });
+ 
+   describe("removing a device", () => {
+diff --git a/test/miss-limit.test.ts b/test/miss-limit.test.ts
+new file mode 100644
+index 0000000..b36cbd3
+--- /dev/null
++++ b/test/miss-limit.test.ts
+@@ -0,0 +1,59 @@
++import type { Response } from "express";
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++
++import { missLimit } from "../src/miss-limit";
++
++const response = () =>
++  ({ set: vi.fn() }) as unknown as Response & { set: ReturnType<typeof vi.fn> };
++const refused = expect.objectContaining({ status: 429, message: "Too many requests" });
++
++describe("missLimit", () => {
++  beforeEach(() => {
++    vi.useFakeTimers();
++  });
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++
++  it("allows max misses in any window, not in each of a row of windows", () => {
++    const take = missLimit({ windowMs: 1000, max: 3, maxKeys: 10 });
++    take("a", response());
++    vi.advanceTimersByTime(900);
++    take("a", response());
++    take("a", response());
++
++    // The first has ended, the other two count until a window after them
++    vi.advanceTimersByTime(200);
++    take("a", response());
++    const res = response();
++    expect(() => take("a", res)).toThrow(refused);
++    expect(res.set).toHaveBeenCalledWith("Retry-After", "1");
++    take("b", response());
++  });
++
++  it("counts what is running, and takes back what was no miss", () => {
++    const take = missLimit({ windowMs: 1000, max: 2, maxKeys: 10 });
++    const giveBack = take("a", response());
++    take("a", response());
++    expect(() => take("a", response())).toThrow(refused);
++
++    giveBack();
++    take("a", response());
++    expect(() => take("a", response())).toThrow(refused);
++  });
++
++  it("refuses a new key when it is full, and forgets none that has a miss", () => {
++    const take = missLimit({ windowMs: 5000, max: 1, maxKeys: 2 });
++    take("a", response());
++    take("b", response())();
++    take("b", response());
++
++    const res = response();
++    expect(() => take("c", res)).toThrow(refused);
++    expect(res.set).toHaveBeenCalledWith("Retry-After", "5");
++    expect(() => take("a", response())).toThrow(refused);
++
++    vi.advanceTimersByTime(5000);
++    take("c", response());
++  });
++});
+-- 
+2.53.0
+

@@ -143,6 +143,34 @@ needs a device firmware with the matching patch.
 - The enrollment by user code and the adoption from the device's page are
   unchanged. It needs 0005, and so 0004, 0003 and 0002.
 
+`0007-feat-devices-keep-a-device-enrollment-for-48-hours-b.patch` makes the
+long wait the default: a device is racked and shows its code, and an admin
+claims it when they get to it.
+
+- `ENROLLMENT_TTL_SECONDS` is 172800 (48 hours) when unset and may be 60 to
+  604800 (7 days). Set it to shorten the wait. An enrollment made by address
+  (0006) keeps 15 minutes, or the setting if that is shorter.
+- An account can send 100 wrong codes in any 24 hours to claim, reject, lookup
+  and screen together; a code that exists does not count. The count is kept in
+  memory: a restart clears it and each instance has its own.
+- A client address can have 1000 live enrollments at a time. This is counted
+  in the database and replaces the 100 per lifetime of 0003; a keyed hash of
+  the address is stored with each row (one migration, a nullable column and an
+  index; the key is `COOKIE_SECRET`, and changing it starts the counts again).
+  The 10,000 live enrollments in all stay, so ten addresses can still use
+  them up, now for days: keep the API behind what limits who can reach it.
+- A client address can poll 7500 times a minute (was 60): 500 devices behind
+  one address, each every 5 seconds.
+- A device may have 3 pending enrollments, as before, and anyone who knows a
+  device's id can ask for them. With the long lifetime that keeps the device
+  out for days. The refusal now says `error: "too_many_pending"`, the server
+  logs a warning once per device id and hour, and the README says how to clear
+  it: reject the codes from the pending list (`ENROLLMENT_PENDING_LIST`) or
+  delete the rows.
+- It needs 0006, and so 0005 to 0002. A device firmware without the matching
+  patch refuses an enrollment that lives longer than a day, so update the
+  devices first or set `ENROLLMENT_TTL_SECONDS=900` until they are.
+
 To check a patch against a new `dev` or new PR heads, run
 `bash .github/selfhost/merge-prs.sh /tmp/inputs.txt` in a clean throwaway clone
 of the fork: it leaves the merged and patched tree checked out. To change the
@@ -155,7 +183,9 @@ without 0003, enrollments live 15 minutes whatever `ENROLLMENT_TTL_SECONDS`
 says; without 0004, `screen` in a request is ignored, and the lookup and
 screen routes and the second migration are gone; without 0005, the cancel
 route is gone and a withdrawn enrollment stays until it expires; without 0006,
-the pairing routes and the third migration are gone. A patch that
+the pairing routes and the third migration are gone; without 0007,
+enrollments live 15 minutes by default and a day at most, with the limits of
+0003, and the fourth migration is gone. A patch that
 another needs goes only together with that other one.
 
 ## Retiring it
